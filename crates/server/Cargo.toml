@@ -1,0 +1,17 @@
+[package]
+name = "quake-server"
+version = "0.2.0"
+edition = "2021"
+
+[lib]
+name = "quake_server"
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow = "1"
+quake-common = { path = "../common" }
+deerpunk-sdk-common = { path = "../../../deerpunk/crates/sdk-common" }
+qcvm = "0.7"
+glam = "0.33"
+qcvm-defs-quake1 = "0.7"
+log = "0.4"

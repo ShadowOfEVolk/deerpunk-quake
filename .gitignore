@@ -1,0 +1,13 @@
+/target/
+id1/
+/gamedir/logs/
+/gamedir/crash_world_dump.txt
+/gamedir/configs/quake-*-check.cfg
+/gamedir/screenshots/
+/gamedir/dlls/
+/gamedir/configs/config.cfg
+/gamedir/configs/video.cfg
+/gamedir/netcode.key
+*.pak
+*.PAK
+.DS_Store

@@ -1,0 +1,19 @@
+[project]
+name = "quake"
+
+[engine]
+gamedir = "./gamedir"
+path = "../deerpunk"
+
+[launch]
+commands = ["map start"]
+
+[[launch.gamelibs]]
+package = "quake-server"
+artifact = "quake_server"
+slot = "server"
+
+[[launch.gamelibs]]
+package = "quake-client"
+artifact = "quake_client"
+slot = "client"

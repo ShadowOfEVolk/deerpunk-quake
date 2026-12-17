@@ -1,0 +1,16 @@
+[package]
+name = "quake-client"
+version = "0.2.0"
+edition = "2021"
+
+[lib]
+name = "quake_client"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+deerpunk-sdk-common = { path = "../../../deerpunk/crates/sdk-common" }
+deerpunk-engine-api = { path = "../../../deerpunk/crates/engine-api" }
+deerpunk-engine-common = { path = "../../../deerpunk/crates/engine-common" }
+quake-common = { path = "../common" }
+glam = "0.33"
+log = "0.4"

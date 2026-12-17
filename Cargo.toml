@@ -1,0 +1,16 @@
+[workspace]
+members = ["crates/common", "crates/client", "crates/server"]
+resolver = "2"
+
+
+[package]
+name = "deerpunk-quake"
+version = "0.2.0"
+edition = "2021"
+
+[dependencies]
+quake-common = { path = "crates/common" }
+serde_json = "1"
+
+[profile.dev]
+debug = 1
