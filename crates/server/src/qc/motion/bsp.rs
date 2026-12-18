@@ -7,8 +7,8 @@
 
 use glam::Vec3;
 use quake_common::bsp::Map;
-pub(crate) use quake_common::predict::Trace;
-use quake_common::predict::{box_trace, free_trace, hull_trace, move_world, HULL_CLIP};
+pub(crate) use quake_common::physics::Trace;
+use quake_common::physics::{box_trace, free_trace, hull_trace, move_world, HULL_CLIP};
 
 pub(super) const SOLID_NOT: i32 = 0;
 pub(super) const SOLID_TRIGGER: i32 = 1;

@@ -157,8 +157,9 @@ code.
 
 ## License
 
-Original source, including the in-tree Rust QuakeC v6 interpreter, is
-[MPL-2.0](LICENSES/MPL-2.0.txt). Physics and prediction are distributed under
+Original source, including the Rust QuakeC v6 interpreter and the client
+prediction controller, is [MPL-2.0](LICENSES/MPL-2.0.txt). The movement and
+collision code used by the client and server is distributed under
 [GPL-2.0-or-later](LICENSES/GPL-2.0-or-later.txt). See [LICENSE](LICENSE) for
 the exact file boundaries and combined distribution requirements. The game
 libraries as a whole are **not MPL-only**. Game data and screenshots are not

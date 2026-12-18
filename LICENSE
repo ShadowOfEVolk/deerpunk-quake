@@ -9,15 +9,18 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 See LICENSES/MPL-2.0.txt. The Exhibit B notice is not applied.
 
-Physics and prediction
+The client prediction controller (crates/common/src/predict.rs) is covered
+by MPL-2.0. It calls the movement implementation listed below.
+
+Movement and collision
 ----------------------
 The following files are distributed under GPL-2.0-or-later:
 
   crates/server/src/qc/motion.rs
   crates/server/src/qc/motion/*.rs
-  crates/common/src/predict.rs
+  crates/common/src/physics.rs
 
-These Rust adaptations implement Quake movement, collision and prediction
+These Rust adaptations implement Quake movement and collision
 for Deerpunk (modified 2026-12-18). Original Quake engine sources:
 https://github.com/id-Software/Quake/tree/master/WinQuake
 (sv_phys.c, sv_move.c, sv_user.c and world.c).
