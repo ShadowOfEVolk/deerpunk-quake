@@ -94,22 +94,19 @@ fn b16(t: vec4<f32>, lo: i32, hi: i32) -> f32 {
 }
 
 // Atlas rect of texture `tex` (x, y, w, h in atlas pixels).
-fn tex_rect(tex: u32, td: texture_2d<f32>) -> vec4<f32> {
+fn tex_rect(tex_slot: u32, tex: u32) -> vec4<f32> {
+    let td = u_textures[tex_index(tex_slot)];
     let r0 = textureLoad(td, vec2<u32>(0u, tex), 0u);
     let r1 = textureLoad(td, vec2<u32>(1u, tex), 0u);
     return vec4<f32>(b16(r0, 0, 1), b16(r0, 2, 3), b16(r1, 0, 1), b16(r1, 2, 3));
 }
 
 // Seconds encoded in the style LUT (little-endian u32 of seconds*64).
-fn map_time(lut: texture_2d<f32>) -> f32 {
+fn map_time(lut_slot: u32) -> f32 {
+    let lut = u_textures[tex_index(lut_slot)];
     let t = textureLoad(lut, vec2<u32>(0u, 1u), 0u);
     let raw = b(t.r) | (b(t.g) << 8u) | (b(t.b) << 16u) | (b(t.a) << 24u);
     return f32(raw) / 64.0;
-}
-
-// Page size of a bound texture (atlas sizes live only on the CPU side).
-fn page_of(t: texture_2d<f32>) -> vec2<f32> {
-    return vec2<f32>(textureDimensions(t, 0u));
 }
 
 // Nearest-texel atlas sample: snap to a texel centre inside `rect`.
@@ -132,7 +129,7 @@ fn baked_light(mat: MaterialData, face_id: u32, luv: vec2<f32>, time: f32) -> f3
     let styles = textureLoad(fd, vec2<u32>(2u, face_id), 0u);
     let lut = u_textures[tex_index(mat.orm_idx)];
     let la = u_textures[tex_index(mat.normal_idx)];
-    let page = page_of(la);
+    let page = vec2<f32>(textureDimensions(la, 0u));
     let p = clamp(luv, vec2<f32>(0.0), block.zw - vec2<f32>(1.0));
     var lit = 0.0;
     for (var s = 0; s < 4; s++) {
@@ -153,7 +150,7 @@ fn surface_color(face_info: vec4<f32>, uv: vec2<f32>, luv: vec2<f32>, time: f32,
     let tex_id = u32(face_info.x);
     let face_id = u32(face_info.y);
     let td = u_textures[tex_index(mat.data_maps.x)];
-    let rect = tex_rect(tex_id, td);
+    let rect = tex_rect(mat.data_maps.x, tex_id);
     let meta2 = textureLoad(td, vec2<u32>(2u, tex_id), 0u);
     let frames = textureLoad(td, vec2<u32>(3u, tex_id), 0u);
     // Per-face flags from _FaceData row 3 (set per-brush by `sync_brushes`).
@@ -199,8 +196,7 @@ fn surface_color(face_info: vec4<f32>, uv: vec2<f32>, luv: vec2<f32>, time: f32,
 // The SAME rect holds two halves: RIGHT half = opaque base, LEFT half =
 // overlay with palette-0 alpha holes composited over it.
 fn sky_color(face_info: vec4<f32>, eye_dir: vec3<f32>, time: f32, mat: MaterialData) -> vec4<f32> {
-    let td = u_textures[tex_index(mat.data_maps.x)];
-    let rect = tex_rect(u32(face_info.x), td);
+    let rect = tex_rect(mat.data_maps.x, u32(face_info.x));
     let st = normalize(vec3<f32>(eye_dir.xy, eye_dir.z * 3.0)).xy * 2.953125;
 
     let half_w = rect.z * 0.5;
@@ -216,7 +212,7 @@ fn sky_color(face_info: vec4<f32>, eye_dir: vec3<f32>, time: f32, mat: MaterialD
 fn shade(in: VsOut, mat: MaterialData) -> vec4<f32> {
     let td = u_textures[tex_index(mat.data_maps.x)];
     let flags = b(textureLoad(td, vec2<u32>(2u, u32(in.face_info.x)), 0u).w);
-    let time = map_time(u_textures[tex_index(mat.orm_idx)]);
+    let time = map_time(mat.orm_idx);
     if ((flags & 2u) != 0u) {
         let eye = normalize(in.world_pos - mesh_mu_slot(in.draw_slot).camera_pos);
         return sky_color(in.face_info, eye, time, mat);

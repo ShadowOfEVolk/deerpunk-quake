@@ -132,16 +132,21 @@ fn run() -> Result<(), String> {
 
     // engine gamedir is always the project gamedir; QUAKE_ID1 is only the pak data source
     let gamedir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("gamedir");
+    let shader_dir = std::path::Path::new(ENGINE_DIR)
+        .join("examples/showcase/gamedir/shaders")
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    // Windows canonicalize returns a verbatim `\\?\` path, but the engine's
+    // file URI resolver expects a regular drive-letter path.
+    let shader_dir = shader_dir.to_string_lossy();
+    let shader_dir = shader_dir
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&shader_dir);
+
     let status = Command::new("cargo")
         .current_dir(ENGINE_DIR)
         .env_remove("RUSTUP_TOOLCHAIN")
-        .env(
-            "SHADER_DIR",
-            std::path::Path::new(ENGINE_DIR)
-                .join("examples/showcase/gamedir/shaders")
-                .canonicalize()
-                .map_err(|e| e.to_string())?,
-        )
+        .env("SHADER_DIR", shader_dir)
         .arg("run")
         .args(std::iter::once("--release").filter(|_| launch.release))
         .arg("--")
