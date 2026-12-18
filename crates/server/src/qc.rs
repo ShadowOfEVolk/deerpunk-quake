@@ -1,14 +1,11 @@
-//! QC VM runtime: loads `progs.dat` against the Quake 1 (`progdefs.q1`) defs
-//! and executes the engine callbacks the server needs.
-//!
-//! Execution limits are the qcvm interpreter's vanilla-compatible defaults
-//! (`MAX_OPS_SINGLE_CALL` = 100k statements per call, `MAX_CALL_DEPTH` = 32),
-//! which turn runaway loops into errors instead of hangs.
+//! QuakeC v6 runtime. Immutable bytecode is shared across levels; each host
+//! owns its global words, strings and live Flecs entities.
+use program::Program;
 
-use std::io::Cursor;
-
-use qcvm::{Backend, QcString, QcVm, VmOptions};
-use qcvm_defs_quake1::Quake1;
+mod args;
+mod interpreter;
+mod program;
+mod types;
 
 mod builtins;
 mod field_inspect;
@@ -23,7 +20,7 @@ mod words;
 use host::Host;
 
 pub(crate) struct Runtime {
-    vm: QcVm,
+    vm: Program,
     api: Option<&'static deerpunk_engine_sdk::EngineApi>,
     host: Host,
     mirrors: Vec<Option<mirror::Mirror>>,
@@ -56,18 +53,8 @@ impl Runtime {
         bytes: &[u8],
         api: Option<&'static deerpunk_engine_sdk::EngineApi>,
     ) -> anyhow::Result<Self> {
-        let mut vm = QcVm::load_with_options(
-            Cursor::new(bytes),
-            &Quake1,
-            VmOptions {
-                backend: Backend::Interpreter,
-                cache_builtins: true,
-                ..VmOptions::default()
-            },
-        )?;
+        let vm = Program::parse(bytes)?;
         let host = Host::with_api(&vm, api)?;
-        vm.add_host_globals(host.host_global_offsets());
-        vm.prepare()?;
         Ok(Self {
             vm,
             api,
@@ -85,9 +72,7 @@ impl Runtime {
     /// Runs the actual QuakeC `SetNewParms` and reads the resulting
     /// `parm1..parm16` spawn parms (`parms[1]` = health, `parms[3]` = shells).
     pub(crate) fn new_parms(&mut self) -> anyhow::Result<[f32; 16]> {
-        self.vm
-            .run(&mut self.host, QcString::new("SetNewParms"), ())?
-            .get::<()>()?;
+        self.vm.run_named(&mut self.host, "SetNewParms")?;
         let mut parms = [0.0; 16];
         for (i, parm) in parms.iter_mut().enumerate() {
             *parm = self.host.float_global(&format!("parm{}", i + 1))?;

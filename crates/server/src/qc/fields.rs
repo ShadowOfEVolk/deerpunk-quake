@@ -18,7 +18,7 @@ impl Fields {
     pub(super) fn new(
         api: Option<&'static EngineApi>,
         width: usize,
-        defs: &[qcvm::FieldDef],
+        defs: &[super::types::FieldDef],
     ) -> anyhow::Result<Self> {
         let scratch = vec![Word::default(); width].into_boxed_slice();
         let (comp, layout) = if let Some(api) = api {

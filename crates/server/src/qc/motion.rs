@@ -20,8 +20,8 @@
 
 use std::num::NonZeroU64;
 
+use super::types::Value;
 use glam::Vec3;
-use qcvm::Value;
 
 use quake_common::bsp::Map;
 use quake_common::game::Cmd;
@@ -132,7 +132,7 @@ impl Phys for Host {
         Host::ent(self, id, key)
     }
     fn has_fn(&self, id: usize, key: &str) -> bool {
-        matches!(Host::val(self, id, key), Value::Function(f) if !f.is_null())
+        matches!(Host::val(self, id, key), Value::Function(f) if f.0 != 0)
     }
     fn time(&self) -> f32 {
         self.time

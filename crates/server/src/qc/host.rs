@@ -1,15 +1,15 @@
-//! Host context for the QuakeC VM: host globals, entity field storage and
-//! builtin dispatch. Modeled on qcvm's own bench host (dense `Value` slots).
+//! Host context for the QuakeC VM: raw global words, entity field storage and
+//! builtin dispatch.
 //!
-//! The host owns **every global** the `progs.dat` declares (this is how the
-//! engine reads/writes `trace_*`, `v_forward`/`v_right`/`v_up`, `frametime`,
-//! `changemap`, `msg_entity`, `time`, `skill`, `parm1..parm16`, ... by name),
-//! plus the entity field storage. Slot `0` is the world (entity `None`, engine
-//! id `0`), slot `1` is the preset player (handle/id `1`); spawned entities get
-//! the lowest free slot and their id equals the handle value.
+//! The host owns **every global word** the `progs.dat` declares (initialized
+//! from the program's globals lump), so the engine reads/writes `trace_*`,
+//! `v_forward`/`v_right`/`v_up`, `frametime`, `changemap`, `msg_entity`,
+//! `time`, `skill`, `parm1..parm16`, ... by name, plus the entity field
+//! storage. Slot `0` is the world (entity `None`, engine id `0`), slot `1` is
+//! the preset player (handle/id `1`); spawned entities get the lowest free
+//! slot and their id equals the handle value.
 
 use std::{
-    any::Any,
     collections::{HashMap, HashSet},
     num::NonZeroU64,
     sync::{
@@ -26,12 +26,14 @@ use quake_common::{
 };
 
 use deerpunk_engine_sdk::EngineApi;
-use qcvm::{
-    userdata::{AddrError, BuiltinArgs, ErasedContext, ErasedFunction, FnCall, QcType},
-    BuiltinDef, EntityRef, EntityTypeDef, QcString, QcVm, Signature, Type, Value, VmType,
-};
 
-use super::{fields::Fields, words::Pool};
+use super::{
+    args::BuiltinArgs,
+    fields::Fields,
+    program::Program,
+    types::{EntityRef, FieldDef, FieldRef, FunctionIndex, QcString, Value, VmScalarType, VmType},
+    words::Pool,
+};
 
 const PI: f32 = std::f32::consts::PI;
 
@@ -97,147 +99,16 @@ impl TeStream {
     }
 }
 
-/// One supported builtin: dispatched by QuakeC builtin number.
-#[derive(Debug, PartialEq)]
-struct Builtin {
-    num: u32,
-    name: &'static str,
-    sig: Signature,
-}
-
-impl Builtin {
-    /// (number, name) of every builtin the host implements; the rest get an
-    /// explicit "not supported" error from `dyn_builtin` unless
-    /// [`super::builtins`] provides them.
-    const NAMES: &[(u32, &'static str)] = &[
-        (6, "break"),
-        (7, "random"),
-        (9, "normalize"),
-        (10, "error"),
-        (11, "objerror"),
-        (12, "vlen"),
-        (13, "vectoyaw"),
-        (14, "spawn"),
-        (15, "remove"),
-        (23, "bprint"),
-        (24, "sprint"),
-        (25, "dprint"),
-        (26, "ftos"),
-        (27, "vtos"),
-        (31, "eprint"),
-        (36, "rint"),
-        (37, "floor"),
-        (38, "ceil"),
-        (43, "fabs"),
-        (47, "nextent"),
-        (81, "stof"),
-    ];
-
-    fn sig(num: u32) -> Signature {
-        match num {
-            6 | 7 | 14 => Signature::fixed([]),
-            9 | 12 | 13 => Signature::fixed([Type::Vector]),
-            10 | 11 => Signature::fixed([Type::String]),
-            15 | 47 => Signature::fixed([Type::Entity]),
-            23 | 25 => Signature::fixed([Type::String]),
-            24 | 31 => Signature::fixed([Type::Entity, Type::String]),
-            26 => Signature::fixed([Type::Float]),
-            27 => Signature::fixed([Type::Vector]),
-            36 | 37 | 38 | 43 => Signature::fixed([Type::Float]),
-            81 => Signature::fixed([Type::String]),
-            n => unreachable!("untracked builtin #{n}"),
-        }
-    }
-
-    fn call(&self, host: &mut Host, args: BuiltinArgs<'_>) -> anyhow::Result<Value> {
-        match self.num {
-            6 => anyhow::bail!("break"),
-            7 => {
-                // 32-bit LCG output: deterministic per run, no dependencies.
-                host.rng = host
-                    .rng
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                let bits = (host.rng >> 33) as u32;
-                Ok(Value::Float((bits >> 8) as f32 / (1u32 << 24) as f32))
-            }
-            9 => Ok(Value::Vector(args.vector(0)?.normalize_or_zero())),
-            10 => anyhow::bail!("Host_Error: {}", string_arg(&args, 0)),
-            11 => anyhow::bail!("Object_Error: {}", string_arg(&args, 0)),
-            12 => Ok(Value::Float(args.vector(0)?.length())),
-            13 => {
-                let v = args.vector(0)?;
-                let yaw = v.y.atan2(v.x) * 180.0 / PI;
-                Ok(Value::Float(if yaw < 0.0 { yaw + 360.0 } else { yaw }))
-            }
-            14 => {
-                let slot = host.spawn();
-                Ok(Value::Entity(handle(slot)))
-            }
-            15 => {
-                let slot = host.slot(args.entity(0)?)?;
-                if slot == 0 {
-                    anyhow::bail!("remove(world)");
-                }
-                host.remove(slot);
-                Ok(Value::Void)
-            }
-            23 => {
-                log::info!("[qc bprint] {}", string_arg(&args, 0));
-                Ok(Value::Void)
-            }
-            24 => {
-                log::info!(
-                    "[qc sprint -> ent {}] {}",
-                    args.entity(0)?.map(|e| e.get()).unwrap_or(0),
-                    string_arg(&args, 1)
-                );
-                Ok(Value::Void)
-            }
-            25 => {
-                log::debug!("[qc dprint] {}", string_arg(&args, 0));
-                Ok(Value::Void)
-            }
-            31 => {
-                log::debug!("[qc eprint] {}", string_arg(&args, 0));
-                Ok(Value::Void)
-            }
-            26 => Ok(Value::String(QcString::new(&format_float(args.float(0)?)))),
-            27 => {
-                let v = args.vector(0)?;
-                Ok(Value::String(QcString::new(&format!(
-                    "'{} {} {}'",
-                    format_float(v.x),
-                    format_float(v.y),
-                    format_float(v.z)
-                ))))
-            }
-            36 => Ok(Value::Float(args.float(0)?.floor() + 0.5)),
-            37 => Ok(Value::Float(args.float(0)?.floor())),
-            38 => Ok(Value::Float(args.float(0)?.ceil())),
-            43 => Ok(Value::Float(args.float(0)?.abs())),
-            47 => {
-                let start = host.slot(args.entity(0)?)?;
-                let next =
-                    (start + 1..host.incarnations.len()).find(|&s| host.incarnations[s].is_some());
-                Ok(Value::Entity(next.map(handle).unwrap_or_default()))
-            }
-            81 => Ok(Value::Float(parse_float(string_arg(&args, 0).as_bytes()))),
-            // Everything else lives in builtins.rs (precache, traceline, sound, ...).
-            n => super::builtins::call(host, n, args),
-        }
-    }
-}
-
 fn handle(slot: usize) -> EntityRef {
     NonZeroU64::new(slot as u64)
 }
 
-fn string_arg(args: &BuiltinArgs<'_>, index: usize) -> String {
-    args.string_bytes(index)
+fn string_arg(host: &Host, args: &BuiltinArgs, index: usize) -> String {
+    args.string_bytes(&host.words, index)
         .ok()
         .flatten()
-        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .map(String::from_utf8_lossy)
+        .map(|c| c.into_owned())
         .unwrap_or_default()
 }
 
@@ -257,9 +128,8 @@ fn parse_float(bytes: &[u8]) -> f32 {
 
 /// The host side of the QuakeC runtime.
 ///
-/// Owns the state the engine reads/writes and the entity field storage; the VM
-/// routes every access to a declared global or entity field through the
-/// [`ErasedContext`] impl below.
+/// Owns the raw global words the interpreter executes against and the entity
+/// field storage.
 ///
 /// Engine-facing API (see the shared contract):
 /// - fields: [`Host::f`], [`Host::v`], [`Host::s`], [`Host::ent`], [`Host::val`],
@@ -291,72 +161,61 @@ pub struct Host {
     /// Entity field name -> field offset (base for vectors/arrays).
     pub(crate) fields: HashMap<String, u16>,
 
-    /// Entity storage: one `QuakeFields` component per live slot. Slot `0` is
-    /// the world (always alive), slot `1` the player. Engine id == slot ==
-    /// handle value.
+    /// Every raw global word, initialized from the program's globals lump.
+    pub(super) globals: Vec<u32>,
+    /// Entity storage: one component per live slot. Slot `0` is the world
+    /// (always alive), slot `1` the player. Engine id == slot == handle value.
     pub(super) edicts: Fields,
-    /// String interning pool backing the words stored in `edicts`.
-    words: Pool,
+    /// String interning pool backing the words stored in `edicts` and the
+    /// string globals.
+    pub(super) words: Pool,
     /// Incarnation stamped at allocation, parallel to the entity slots: `None`
-    /// while
-    /// the slot is free. Drawn from [`NEXT_GENERATION`], strictly increasing
-    /// across reuse and across Host recreation in one process.
+    /// while the slot is free. Drawn from [`NEXT_GENERATION`], strictly
+    /// increasing across reuse and across Host recreation in one process.
     incarnations: Vec<Option<u64>>,
-    /// Every registered host global address (scalar addresses: vector globals
-    /// occupy offset, offset+1, offset+2).
-    host_offsets: Vec<u16>,
-    /// Host global values by scalar address.
-    values: HashMap<u16, Value>,
-    /// Declared type per scalar address (vector components are `Float`).
-    types: HashMap<u16, Type>,
+    /// Host global root addresses by def name (`put`/`global` by name).
+    global_names: HashMap<String, u16>,
     /// Root addresses of vector globals (whole-value reads/writes go here).
     vector_roots: HashSet<u16>,
-    /// Global def name -> root address (allows `put`/`global` by name).
-    global_names: HashMap<String, u16>,
-    /// Field offsets used by `OP_STATE`, when the progs declare them.
+    /// Declared scalar type per scalar address (vector components `Float`).
+    scalar_types: HashMap<u16, VmScalarType>,
+    /// Field offsets used by [`Host::state`], when the progs declare them.
     state_fields: Option<(u16, u16, u16)>,
-    builtins: Vec<(u32, Arc<Builtin>)>,
     rng: u64,
     /// Inline `Write*` temp-entity recogniser (gunshot muzzle flash).
     pub(crate) te: TeStream,
 }
 
 impl Host {
-    /// Builds the host against a prepared VM: every global the `progs.dat`
-    /// declares becomes a host global (initialized from the `progs.dat` lump),
-    /// so `put`/`global` can reach any name (`trace_*`, `v_forward`, ...).
-    ///
-    /// Pass [`Host::host_global_offsets`] to [`QcVm::add_host_globals`] before
-    /// `prepare`.
-    #[cfg(test)]
-    pub fn new(vm: &QcVm) -> anyhow::Result<Self> {
-        Self::with_api(vm, None)
-    }
-
-    /// Builds the host against a prepared VM and an optional engine API. With
-    /// an API, edict fields live in dynamic `QuakeFields` components in the
-    /// engine world; with `None`, the same slots run on flat in-memory backing.
-    pub fn with_api(vm: &QcVm, api: Option<&'static EngineApi>) -> anyhow::Result<Self> {
+    /// Builds the host against the parsed `progs.dat`: every global word the
+    /// program declares (initialized from its globals lump) becomes host
+    /// state, so `put`/`global` can reach any name (`trace_*`, `v_forward`,
+    /// ...).
+    pub fn with_api(program: &Program, api: Option<&'static EngineApi>) -> anyhow::Result<Self> {
         // The engine hard-depends on these; foreign progs that lack them must
         // not run.
         for name in ["self", "other", "world", "time"] {
-            vm.global_defs()
+            program
+                .global_defs
                 .iter()
-                .find(|def| def.name.as_bytes() == Some(name.as_bytes()))
+                .find(|def| def.name == QcString::new(name))
                 .ok_or_else(|| anyhow::format_err!("progs.dat has no global `{name}`"))?;
         }
         for i in 1..=16usize {
             let name = format!("parm{i}");
-            vm.global_defs()
+            program
+                .global_defs
                 .iter()
-                .find(|def| def.name.as_bytes() == Some(name.as_bytes()))
+                .find(|def| def.name == QcString::new(name.as_str()))
                 .ok_or_else(|| anyhow::format_err!("progs.dat has no global `{name}`"))?;
         }
 
         let mut host = Self::build(
-            vm.global_defs(),
-            vm.field_defs(),
-            |addr| vm.initial_global(addr).ok(),
+            &program.global_defs,
+            &program.field_defs,
+            &program.globals,
+            program.width,
+            program.strings.clone(),
             api,
         )?;
         // Engine-set values, independent of the progs initial contents.
@@ -364,25 +223,27 @@ impl Host {
         Ok(host)
     }
 
-    /// Constructs the storage from the progs' defs. `initial` provides the
-    /// value a fresh global address should start with (the `progs.dat` lump
-    /// value, or `None` for zero).
+    /// Constructs the storage from the progs' defs. `initial` holds the raw
+    /// global words from the `progs.dat` lump.
     fn build(
-        global_defs: &[qcvm::GlobalDef],
-        field_defs: &[qcvm::FieldDef],
-        mut initial: impl FnMut(u16) -> Option<Value>,
+        global_defs: &[FieldDef],
+        field_defs: &[FieldDef],
+        initial: &[u32],
+        width: usize,
+        strings: Arc<[u8]>,
         api: Option<&'static EngineApi>,
     ) -> anyhow::Result<Self> {
-        let mut values = HashMap::new();
-        let mut types = HashMap::new();
-        let mut vector_roots = HashSet::new();
         let mut global_names = HashMap::new();
+        let mut vector_roots = HashSet::new();
+        let mut scalar_types = HashMap::new();
+        let mut top_word = 0usize;
 
-        // QuakeC also lists function locals here. Intercepting those offsets
-        // hides the arguments the VM writes into its own call frames.
+        // QuakeC also lists function locals here. Skipping those offsets
+        // (everything past `end_sys_globals`) hides the arguments the
+        // interpreter writes into its own call frames.
         let system_end = global_defs
             .iter()
-            .find(|d| d.name.as_bytes() == Some(b"end_sys_globals"))
+            .find(|d| d.name == QcString::new("end_sys_globals"))
             .map(|d| d.offset);
         for def in global_defs {
             let name = def
@@ -403,30 +264,26 @@ impl Host {
             }
             // Vector defs cover three words; Void/unknown defs are untyped
             // words and behave as floats.
-            let (root, ty) = match def.type_ {
-                VmType::Vector => {
-                    vector_roots.insert(def.offset);
-                    (def.offset, Type::Vector)
-                }
-                VmType::Scalar(qcvm::VmScalarType::Void) => (def.offset, Type::Float),
-                _ => (def.offset, Type::try_from(def.type_).unwrap_or(Type::Float)),
+            let scalar = match def.type_ {
+                VmType::Vector => VmScalarType::Float,
+                VmType::Scalar(scalar) => match scalar {
+                    VmScalarType::Void => VmScalarType::Float,
+                    scalar => scalar,
+                },
             };
-            global_names.entry(name).or_insert(root);
-            let span = if ty == Type::Vector { 3 } else { 1 };
+            global_names.entry(name).or_insert(def.offset);
+            let span = if def.type_ == VmType::Vector { 3 } else { 1 };
+            if def.type_ == VmType::Vector {
+                vector_roots.insert(def.offset);
+            }
             for i in 0..span {
-                let addr = root + i as u16;
-                if types.contains_key(&addr) {
-                    continue;
-                }
-                let scalar_ty = if ty == Type::Vector { Type::Float } else { ty };
-                let value = initial(addr).unwrap_or_else(|| Value::zero(scalar_ty));
-                types.insert(addr, scalar_ty);
-                values.insert(addr, value);
+                let addr = def.offset + i as u16;
+                scalar_types.entry(addr).or_insert(scalar);
+                top_word = top_word.max(addr as usize + 1);
             }
         }
 
         let mut fields = HashMap::new();
-        let mut width = 0usize;
         for def in field_defs {
             let name = def
                 .name
@@ -436,30 +293,20 @@ impl Host {
             if !name.is_empty() {
                 fields.entry(name).or_insert(def.offset);
             }
-            let span = if def.type_ == VmType::Vector { 3 } else { 1 };
-            width = width.max(def.offset as usize + span);
         }
         let state_fields = ["nextthink", "frame", "think"]
             .into_iter()
             .all(|n| fields.contains_key(n))
             .then(|| (fields["nextthink"], fields["frame"], fields["think"]));
 
+        // Raw global words: the program's initialized lump, extended with
+        // zero words for any address the defs name beyond it.
+        let mut globals = initial.to_vec();
+        globals.resize(globals.len().max(top_word), 0);
+
         // Slot 0 = world, slot 1 = player; they hold the first incarnations.
         let incarnations = vec![Some(next_generation()), Some(next_generation())];
 
-        let builtins = Builtin::NAMES
-            .iter()
-            .map(|&(num, name)| {
-                (
-                    num,
-                    Arc::new(Builtin {
-                        num,
-                        name,
-                        sig: Builtin::sig(num),
-                    }),
-                )
-            })
-            .collect();
         let mut host = Self {
             map: None,
             models: vec![String::new()],
@@ -472,16 +319,14 @@ impl Host {
             skill: 0.0,
             styles: HashMap::new(),
             fields,
-            host_offsets: values.keys().copied().collect(),
-            values,
-            types,
-            vector_roots,
+            globals,
             global_names,
+            vector_roots,
+            scalar_types,
             edicts: Fields::new(api, width, field_defs)?,
-            words: Pool::new(field_defs, width),
+            words: Pool::new(field_defs, width, strings),
             incarnations,
             state_fields,
-            builtins,
             rng: 0x9E3779B97F4A7C15,
             te: TeStream::default(),
         };
@@ -505,12 +350,6 @@ impl Host {
         for i in 1..=16usize {
             put(self, &format!("parm{i}"), Value::Float(0.0));
         }
-    }
-
-    /// Offsets of every host-owned global (vector globals contribute three
-    /// addresses); pass to [`QcVm::add_host_globals`].
-    pub fn host_global_offsets(&self) -> Vec<u16> {
-        self.host_offsets.clone()
     }
 
     /// Float value of a host-owned global by def name (e.g. `parm2`).
@@ -632,8 +471,9 @@ impl Host {
 
     // -- entity lifecycle ----------------------------------------------------
 
-    /// Allocates an entity and returns its engine id (handle value).
-    pub(super) fn spawn(&mut self) -> usize {
+    /// Allocates an entity and returns its engine id (handle value). Errors
+    /// past 65535 live slots: OP_ADDRESS stores the slot in 16 bits.
+    pub(super) fn spawn(&mut self) -> anyhow::Result<usize> {
         // The world at 0 is permanent; start the search at the player slot.
         let slot = match (1..self.incarnations.len()).find(|&s| self.incarnations[s].is_none()) {
             Some(slot) => slot,
@@ -642,8 +482,9 @@ impl Host {
                 self.incarnations.len() - 1
             }
         };
+        anyhow::ensure!(slot <= 65535, "too many live edicts (slot {slot} > 65535)");
         self.allocate(slot);
-        slot
+        Ok(slot)
     }
 
     /// Frees an entity (the world is never freed). Unknown ids are ignored.
@@ -662,8 +503,8 @@ impl Host {
         self.incarnations.get(id).copied().flatten()
     }
 
-    /// String field `key` of entity `id`, borrowed straight from the field
-    /// blob (allocation-free); `""` for a free slot or missing field.
+    /// String field `key` of entity `id`, resolved through the pool;
+    /// `""` for a free slot or missing field.
     pub(super) fn string_field(&self, id: usize, key: &str) -> &str {
         let Some(&base) = self.fields.get(key) else {
             return "";
@@ -671,7 +512,6 @@ impl Host {
         self.words.string(self.edicts.read(id, base as usize))
     }
 
-    /// `classname` of entity `id`.
     pub(super) fn classname(&self, id: usize) -> &str {
         self.string_field(id, "classname")
     }
@@ -719,6 +559,119 @@ impl Host {
         }
     }
 
+    // -- VM entry points -----------------------------------------------------
+
+    /// Dispatches builtin `number` with `argc` args read from the raw globals.
+    pub(super) fn builtin(&mut self, number: u32, argc: usize) -> anyhow::Result<Value> {
+        let args = BuiltinArgs::new(&self.globals[4..], argc)?;
+        match number {
+            6 => anyhow::bail!("break"),
+            7 => {
+                // 32-bit LCG output: deterministic per run, no dependencies.
+                self.rng = self
+                    .rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let bits = (self.rng >> 33) as u32;
+                Ok(Value::Float((bits >> 8) as f32 / (1u32 << 24) as f32))
+            }
+            9 => Ok(Value::Vector(args.vector(0)?.normalize_or_zero())),
+            10 => anyhow::bail!("Host_Error: {}", string_arg(self, &args, 0)),
+            11 => anyhow::bail!("Object_Error: {}", string_arg(self, &args, 0)),
+            12 => Ok(Value::Float(args.vector(0)?.length())),
+            13 => {
+                let v = args.vector(0)?;
+                let yaw = v.y.atan2(v.x) * 180.0 / PI;
+                Ok(Value::Float(if yaw < 0.0 { yaw + 360.0 } else { yaw }))
+            }
+            14 => Ok(Value::Entity(handle(self.spawn()?))),
+            15 => {
+                let slot = self.slot(args.entity(0)?)?;
+                if slot == 0 {
+                    anyhow::bail!("remove(world)");
+                }
+                self.remove(slot);
+                Ok(Value::Void)
+            }
+            23 => {
+                log::info!("[qc bprint] {}", string_arg(self, &args, 0));
+                Ok(Value::Void)
+            }
+            24 => {
+                log::info!(
+                    "[qc sprint -> ent {}] {}",
+                    args.entity(0)?.map(|e| e.get()).unwrap_or(0),
+                    string_arg(self, &args, 1)
+                );
+                Ok(Value::Void)
+            }
+            25 => {
+                log::debug!("[qc dprint] {}", string_arg(self, &args, 0));
+                Ok(Value::Void)
+            }
+            31 => {
+                log::debug!("[qc eprint] {}", string_arg(self, &args, 0));
+                Ok(Value::Void)
+            }
+            26 => Ok(Value::String(QcString::new(&format_float(args.float(0)?)))),
+            27 => {
+                let v = args.vector(0)?;
+                Ok(Value::String(QcString::new(&format!(
+                    "'{} {} {}'",
+                    format_float(v.x),
+                    format_float(v.y),
+                    format_float(v.z)
+                ))))
+            }
+            36 => Ok(Value::Float(args.float(0)?.floor() + 0.5)),
+            37 => Ok(Value::Float(args.float(0)?.floor())),
+            38 => Ok(Value::Float(args.float(0)?.ceil())),
+            43 => Ok(Value::Float(args.float(0)?.abs())),
+            47 => {
+                let start = self.slot(args.entity(0)?)?;
+                let next =
+                    (start + 1..self.incarnations.len()).find(|&s| self.incarnations[s].is_some());
+                Ok(Value::Entity(next.map(handle).unwrap_or_default()))
+            }
+            81 => Ok(Value::Float(parse_float(
+                string_arg(self, &args, 0).as_bytes(),
+            ))),
+            // Everything else lives in builtins.rs (precache, traceline, sound, ...).
+            n => super::builtins::call(self, n, args),
+        }
+    }
+
+    /// Vanilla OP_STATE: self.nextthink = time + 0.1; self.frame = frame;
+    /// self.think = think_fn.
+    pub(super) fn state(&mut self, frame: f32, think_fn: Value) -> anyhow::Result<()> {
+        let Some((nextthink, frame_f, think)) = self.state_fields else {
+            anyhow::bail!("OP_STATE: progs has no nextthink/frame/think fields");
+        };
+        let self_addr = self
+            .global_names
+            .get("self")
+            .copied()
+            .ok_or_else(|| anyhow::format_err!("OP_STATE: no `self` global"))?;
+        let slot = match self.global_value(self_addr) {
+            Value::Entity(Some(h)) => h.get() as usize,
+            _ => anyhow::bail!("OP_STATE: `self` is not an entity"),
+        };
+        let time_addr = self
+            .global_names
+            .get("time")
+            .copied()
+            .ok_or_else(|| anyhow::format_err!("OP_STATE: no `time` global"))?;
+        let time = match self.global_value(time_addr) {
+            Value::Float(t) => t,
+            _ => 0.0,
+        };
+        anyhow::ensure!(self.alive(slot), "OP_STATE: self is not alive");
+        self.store_word(slot, nextthink, Value::Float(time + 0.1));
+        self.store_word(slot, frame_f, Value::Float(frame));
+        self.store_word(slot, think, think_fn);
+        Ok(())
+    }
+
     // -- internals -----------------------------------------------------------
 
     /// Decodes the word at `index` of slot `id`; `Value::Void` for a free slot
@@ -764,16 +717,45 @@ impl Host {
         }
     }
 
+    /// Decodes a raw global word according to the declared scalar type.
+    fn decode_global_word(&self, raw: u32, ty: VmScalarType) -> Value {
+        match ty {
+            VmScalarType::Entity => Value::Entity(NonZeroU64::new(raw as u64)),
+            VmScalarType::String => Value::String(self.words.string_value(raw)),
+            VmScalarType::Function => Value::Function(FunctionIndex(raw as i32)),
+            VmScalarType::FieldRef => Value::Field(FieldRef { offset: raw as u16 }),
+            // Float and untyped Void words hold IEEE bits.
+            _ => Value::Float(f32::from_bits(raw)),
+        }
+    }
+
+    /// Encodes a scalar `value` into a raw global word. Strings intern through
+    /// the pool; anything else keeps its bits.
+    fn encode_global_word(&mut self, value: Value) -> anyhow::Result<u32> {
+        Ok(match value {
+            Value::Float(f) => f.to_bits(),
+            Value::Entity(e) => e.map(|h| h.get() as u32).unwrap_or(0),
+            Value::String(s) => self.words.encode(Value::String(s)).0,
+            Value::Function(i) => i.0 as u32,
+            Value::Field(f) => f.offset as u32,
+            Value::Void => 0,
+            Value::Vector(_) => anyhow::bail!("vector value in a scalar global word"),
+        })
+    }
+
     /// Value of the (scalar or whole vector) global rooted at `addr`.
     fn global_value(&self, addr: u16) -> Value {
         if self.vector_roots.contains(&addr) {
-            let comp = |i: u16| match self.values.get(&(addr + i)) {
-                Some(Value::Float(f)) => *f,
-                _ => 0.0,
+            let comp = |i: u16| {
+                f32::from_bits(self.globals.get((addr + i) as usize).copied().unwrap_or(0))
             };
             Value::Vector(Vec3::new(comp(0), comp(1), comp(2)))
         } else {
-            self.values.get(&addr).cloned().unwrap_or(Value::Void)
+            match self.scalar_types.get(&addr) {
+                Some(&ty) => self
+                    .decode_global_word(self.globals.get(addr as usize).copied().unwrap_or(0), ty),
+                None => Value::Void,
+            }
         }
     }
 
@@ -782,208 +764,67 @@ impl Host {
         match value {
             Value::Vector(v) if self.vector_roots.contains(&addr) => {
                 for (i, c) in v.to_array().into_iter().enumerate() {
-                    self.values.insert(addr + i as u16, Value::Float(c));
+                    self.store_global_word(addr + i as u16, c.to_bits());
                 }
             }
-            value => {
-                self.values.insert(addr, value);
-            }
+            value => match self.encode_global_word(value) {
+                Ok(raw) => self.store_global_word(addr, raw),
+                Err(e) => log::warn!("put: {e}"),
+            },
         }
+    }
+
+    /// Raw write of one global word, growing the storage if needed.
+    fn store_global_word(&mut self, addr: u16, raw: u32) {
+        let index = addr as usize;
+        if self.globals.len() <= index {
+            self.globals.resize(index + 1, 0);
+        }
+        self.globals[index] = raw;
     }
 }
 
-impl QcType for Builtin {
-    fn type_(&self) -> Type {
-        Type::Function
-    }
-    fn is_null(&self) -> bool {
-        false
-    }
-}
-
-impl ErasedFunction for Builtin {
-    fn dyn_signature(&self) -> anyhow::Result<&Signature> {
-        Ok(&self.sig)
-    }
-
-    fn dyn_call(&self, call: FnCall<'_>) -> anyhow::Result<Value> {
-        let (args, mut call) = call.split();
-        let host = call
-            .context_mut()
-            .dyn_as_any_mut()
-            .and_then(|any| any.downcast_mut::<Host>())
-            .ok_or_else(|| anyhow::format_err!("builtin called without the qc host context"))?;
-        self.call(host, args)
-    }
-}
-
-impl ErasedContext for Host {
-    fn dyn_as_any_mut(&mut self) -> Option<&mut dyn Any> {
-        Some(self)
-    }
-
-    fn dyn_builtin(&self, def: &BuiltinDef) -> anyhow::Result<Arc<dyn ErasedFunction>> {
-        let num = def
-            .builtin_number()
-            .ok_or_else(|| anyhow::format_err!("function `{}` has no builtin number", def.name))?;
-        if let Some((_, b)) = self.builtins.iter().find(|(n, _)| *n == num) {
-            return Ok(b.clone());
-        }
-        // Builtins this file doesn't implement live in builtins.rs; its
-        // `signature` doubles as the "is implemented" check.
-        let sig = super::builtins::signature(num).ok_or_else(|| {
-            anyhow::format_err!(
-                "builtin #{num} `{}` not supported by the qc host",
-                def.name
-                    .to_string_lossy()
-                    .unwrap_or_else(|| "<unnamed>".into())
-            )
-        })?;
-        Ok(Arc::new(Builtin { num, name: "", sig }))
-    }
-
-    fn dyn_entity_get(
-        &self,
-        ent: EntityRef,
-        field: u16,
-        ty: Type,
-        _: &EntityTypeDef,
-    ) -> Result<Value, AddrError<anyhow::Error>> {
-        let slot = self.slot(ent).map_err(|e| AddrError::Other { error: e })?;
-        let field = field as usize;
-        let scalar = |i: usize| -> Result<f32, AddrError<anyhow::Error>> {
-            Ok(self.read_word(slot, i).or_zero(Type::Float).try_into()?)
-        };
-        Ok(match ty {
-            Type::Vector => Value::Vector(Vec3::new(
-                scalar(field)?,
-                scalar(field + 1)?,
-                scalar(field + 2)?,
-            )),
-            // Unwritten edict words are typed zeroes, including for QC !self.speed.
-            _ => self.read_word(slot, field).or_zero(ty),
-        })
-    }
-
-    fn dyn_entity_set(
-        &mut self,
-        ent: EntityRef,
-        field: u16,
-        value: Value,
-        _: &EntityTypeDef,
-    ) -> Result<(), AddrError<anyhow::Error>> {
-        let slot = self.slot(ent).map_err(|e| AddrError::Other { error: e })?;
-        self.store_word(slot, field, value);
-        Ok(())
-    }
-
-    fn dyn_state(&mut self, frame: f32, think_fn: Value) -> anyhow::Result<()> {
-        // Vanilla OP_STATE: self.nextthink = time + 0.1; self.frame = frame;
-        // self.think = think_fn.
-        let Some((nextthink, frame_f, think)) = self.state_fields else {
-            anyhow::bail!("OP_STATE: progs has no nextthink/frame/think fields");
-        };
-        let self_addr = self
-            .global_names
-            .get("self")
-            .copied()
-            .ok_or_else(|| anyhow::format_err!("OP_STATE: no `self` global"))?;
-        let slot = match self.global_value(self_addr) {
-            Value::Entity(Some(h)) => h.get() as usize,
-            _ => anyhow::bail!("OP_STATE: `self` is not an entity"),
-        };
-        let time_addr = self
-            .global_names
-            .get("time")
-            .copied()
-            .ok_or_else(|| anyhow::format_err!("OP_STATE: no `time` global"))?;
-        let time = match self.global_value(time_addr) {
-            Value::Float(t) => t,
-            _ => 0.0,
-        };
-        if !self.alive(slot) {
-            anyhow::bail!("OP_STATE: self is not alive");
-        }
-        self.store_word(slot, nextthink, Value::Float(time + 0.1));
-        self.store_word(slot, frame_f, Value::Float(frame));
-        self.store_word(slot, think, think_fn);
-        Ok(())
-    }
-
-    fn dyn_global(&self, def: u16, ty: Type) -> Result<Value, AddrError<anyhow::Error>> {
-        if !self.values.contains_key(&def) {
-            return Err(AddrError::OutOfRange);
-        }
-        if ty == Type::Vector && self.vector_roots.contains(&def) {
-            return Ok(self.global_value(def));
-        }
-        Ok(self.values.get(&def).cloned().unwrap_or(Value::Void))
-    }
-
-    fn dyn_set_global(&mut self, def: u16, value: Value) -> Result<(), AddrError<anyhow::Error>> {
-        if !self.values.contains_key(&def) {
-            return Err(AddrError::OutOfRange);
-        }
-        self.set_global_at(def, value);
-        Ok(())
-    }
-
-    fn dyn_global_type(&self, def: u16) -> Option<Type> {
-        self.types.get(&def).copied()
-    }
+#[cfg(test)]
+pub(super) fn test_host() -> Host {
+    let f = |name: &str, offset: u16, ty: VmType| FieldDef {
+        type_: ty,
+        offset,
+        name: QcString::new(name),
+    };
+    let fields = vec![
+        f("health", 0, VmType::Scalar(VmScalarType::Float)),
+        f("origin", 1, VmType::Vector),
+        f("classname", 4, VmType::Scalar(VmScalarType::String)),
+        f("target", 5, VmType::Scalar(VmScalarType::Entity)),
+        f("think", 6, VmType::Scalar(VmScalarType::Function)),
+        f("nextthink", 7, VmType::Scalar(VmScalarType::Float)),
+        f("frame", 8, VmType::Scalar(VmScalarType::Float)),
+        f("stats", 9, VmType::Scalar(VmScalarType::Float)),
+    ];
+    let mut globals = vec![
+        f("self", 0, VmType::Scalar(VmScalarType::Entity)),
+        f("time", 1, VmType::Scalar(VmScalarType::Float)),
+        f("skill", 2, VmType::Scalar(VmScalarType::Float)),
+        f("trace_fraction", 3, VmType::Scalar(VmScalarType::Float)),
+        f("trace_endpos", 4, VmType::Vector),
+        f("trace_ent", 7, VmType::Scalar(VmScalarType::Entity)),
+        f("changemap", 8, VmType::Scalar(VmScalarType::String)),
+        f("v_forward", 9, VmType::Vector),
+        f("frametime", 12, VmType::Scalar(VmScalarType::Float)),
+        f("msg_entity", 13, VmType::Scalar(VmScalarType::Entity)),
+        f("end_sys_globals", 14, VmType::Scalar(VmScalarType::Void)),
+    ];
+    // Room for interpreter call frames (args land at words 4+): 48 words.
+    globals.push(f("", 47, VmType::Scalar(VmScalarType::Void)));
+    let mut host =
+        Host::build(&globals, &fields, &[0; 48], 10, Arc::from(vec![]), None).expect("build");
+    host.reset_engine_globals();
+    host
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
-
-    use qcvm::{Backend, Function, FunctionIndex, VmOptions, VmScalarType};
-
-    fn f(name: &str, offset: u16, ty: VmType) -> qcvm::FieldDef {
-        qcvm::FieldDef {
-            type_: ty,
-            offset,
-            name: QcString::new(name),
-        }
-    }
-
-    fn g(name: &str, offset: u16, ty: VmType) -> qcvm::GlobalDef {
-        qcvm::GlobalDef {
-            save: false,
-            type_: ty,
-            offset,
-            name: QcString::new(name),
-        }
-    }
-
-    fn test_host() -> Host {
-        let fields = vec![
-            f("health", 0, VmType::Scalar(VmScalarType::Float)),
-            f("origin", 1, VmType::Vector),
-            f("classname", 4, VmType::Scalar(VmScalarType::String)),
-            f("target", 5, VmType::Scalar(VmScalarType::Entity)),
-            f("think", 6, VmType::Scalar(VmScalarType::Function)),
-            f("nextthink", 7, VmType::Scalar(VmScalarType::Float)),
-            f("frame", 8, VmType::Scalar(VmScalarType::Float)),
-            f("stats", 9, VmType::Scalar(VmScalarType::Float)),
-        ];
-        let globals = vec![
-            g("self", 0, VmType::Scalar(VmScalarType::Entity)),
-            g("time", 1, VmType::Scalar(VmScalarType::Float)),
-            g("skill", 2, VmType::Scalar(VmScalarType::Float)),
-            g("trace_fraction", 3, VmType::Scalar(VmScalarType::Float)),
-            g("trace_endpos", 4, VmType::Vector),
-            g("trace_ent", 7, VmType::Scalar(VmScalarType::Entity)),
-            g("changemap", 8, VmType::Scalar(VmScalarType::String)),
-            g("v_forward", 9, VmType::Vector),
-            g("frametime", 12, VmType::Scalar(VmScalarType::Float)),
-            g("msg_entity", 13, VmType::Scalar(VmScalarType::Entity)),
-        ];
-        let mut host = Host::build(&globals, &fields, |_| None, None).expect("build");
-        host.reset_engine_globals();
-        host
-    }
 
     #[test]
     fn incarnation_tracks_reuse() {
@@ -995,7 +836,7 @@ mod tests {
         assert_eq!(host.incarnation(2), None);
         assert!(host.resolve_edict(0, world_gen).is_some());
 
-        let a = host.spawn();
+        let a = host.spawn().unwrap();
         let inc_a = host.incarnation(a).unwrap();
         host.set(a, "classname", Value::String(QcString::new("monster")));
         assert_eq!(host.classname(a), "monster");
@@ -1005,7 +846,7 @@ mod tests {
         assert_eq!(host.classname(a), "", "freed slot has no classname");
 
         // The lowest free slot is reused; its incarnation must not repeat.
-        let b = host.spawn();
+        let b = host.spawn().unwrap();
         assert_eq!(b, a, "lowest free slot reused");
         assert!(
             host.incarnation(b).unwrap() > inc_a,
@@ -1021,7 +862,7 @@ mod tests {
     #[test]
     fn stale_handles_rejected_on_reuse() {
         let mut host = test_host();
-        let id = host.spawn();
+        let id = host.spawn().unwrap();
         let gen = host.incarnation(id).unwrap();
         assert_eq!(host.resolve_edict(id as u32, gen), Some(id));
 
@@ -1030,7 +871,7 @@ mod tests {
 
         // Slot is reused with a strictly larger generation: the old handle
         // stays stale, only the new one resolves.
-        let again = host.spawn();
+        let again = host.spawn().unwrap();
         assert_eq!(again, id, "lowest free slot reused");
         let new_gen = host.incarnation(again).unwrap();
         assert!(new_gen > gen);
@@ -1047,7 +888,7 @@ mod tests {
         let a_world = host_a.incarnation(0).unwrap();
         let b_world = host_b.incarnation(0).unwrap();
         assert_ne!(a_world, b_world);
-        let spawned = host_b.spawn();
+        let spawned = host_b.spawn().unwrap();
         assert!(host_b.incarnation(spawned).unwrap() > b_world);
     }
 
@@ -1068,15 +909,8 @@ mod tests {
         assert_eq!(host.s(1, "classname"), "player");
         host.set(1, "target", Value::Entity(NonZeroU64::new(7)));
         assert_eq!(host.ent(1, "target"), 7);
-        host.set(
-            1,
-            "think",
-            Value::Function(Function::Index(FunctionIndex(3))),
-        );
-        assert!(matches!(
-            host.val(1, "think"),
-            Value::Function(Function::Index(i)) if i.0 == 3
-        ));
+        host.set(1, "think", Value::Function(FunctionIndex(3)));
+        assert!(matches!(host.val(1, "think"), Value::Function(i) if i == FunctionIndex(3)));
 
         // World reads are zero, writes land in world storage.
         assert_eq!(host.f(0, "health"), 0.0);
@@ -1084,7 +918,7 @@ mod tests {
         assert_eq!(host.f(0, "health"), 5.0);
 
         // Spawn takes the lowest free slot, then remove frees it.
-        assert_eq!(host.spawn(), 2);
+        assert_eq!(host.spawn().unwrap(), 2);
         assert!(host.alive(2));
         assert_eq!(host.len(), 3);
         host.set(2, "health", Value::Float(50.0));
@@ -1092,7 +926,7 @@ mod tests {
         host.remove(2);
         assert!(!host.alive(2));
         assert_eq!(host.f(2, "health"), 0.0);
-        assert_eq!(host.spawn(), 2, "slot reused");
+        assert_eq!(host.spawn().unwrap(), 2, "slot reused");
 
         // World can't be removed, unknown ids are ignored.
         host.remove(0);
@@ -1137,7 +971,7 @@ mod tests {
         host.put("msg_entity", Value::Entity(None));
         assert_eq!(host.global("msg_entity"), Value::Entity(None));
 
-        // float_global used by Runtime::new_parms.
+        // float_global used by the runtime on connect.
         host.put("frametime", Value::Float(0.1));
         assert_eq!(host.float_global("frametime").unwrap(), 0.1);
         assert!(host.float_global("nope").is_err());
@@ -1158,18 +992,41 @@ mod tests {
         let mut host = test_host();
         host.put("time", Value::Float(10.0));
         // self is the player (id 1) after reset_engine_globals.
-        ErasedContext::dyn_state(
-            &mut host,
-            3.0,
-            Value::Function(Function::Index(FunctionIndex(7))),
-        )
-        .expect("state");
+        host.state(3.0, Value::Function(FunctionIndex(7)))
+            .expect("state");
         assert_eq!(host.f(1, "frame"), 3.0);
-        assert!(matches!(
-            host.val(1, "think"),
-            Value::Function(Function::Index(i)) if i.0 == 7
-        ));
+        assert!(matches!(host.val(1, "think"), Value::Function(i) if i == FunctionIndex(7)));
         assert!((host.f(1, "nextthink") - 10.1f32).abs() < 1e-6f32);
+    }
+
+    #[test]
+    fn builtin_dispatch_math_and_strings() {
+        let mut host = test_host();
+        host.globals[4] = 2.5f32.to_bits(); // parm slot: first arg word
+        assert_eq!(host.builtin(43, 1).unwrap(), Value::Float(2.5)); // fabs
+        assert_eq!(host.builtin(37, 1).unwrap(), Value::Float(2.0)); // floor
+
+        // ftos drops the trailing ".0".
+        host.globals[4] = 8.0f32.to_bits();
+        assert_eq!(
+            host.builtin(26, 1).unwrap(),
+            Value::String(QcString::new("8"))
+        );
+
+        // random lands in [0,1) and advances deterministically.
+        let Value::Float(r) = host.builtin(7, 0).unwrap() else {
+            panic!("random returns a float");
+        };
+        assert!((0.0..1.0).contains(&r));
+
+        // break errors out.
+        assert!(host.builtin(6, 0).is_err());
+
+        // vectoyaw +90 for +y.
+        host.globals[4] = 0.0f32.to_bits();
+        host.globals[5] = 1.0f32.to_bits();
+        host.globals[6] = 0.0f32.to_bits();
+        assert_eq!(host.builtin(13, 1).unwrap(), Value::Float(90.0));
     }
 
     /// Opt-in: needs a real id1 directory (e.g. Quake 1.06) in `QUAKE_ID1`.
@@ -1183,19 +1040,8 @@ mod tests {
         };
         let vfs = quake_common::Vfs::open(std::path::Path::new(&id1)).expect("id1");
         let progs = vfs.read("progs.dat").expect("progs.dat in id1");
-        let mut vm = QcVm::load_with_options(
-            Cursor::new(progs),
-            &qcvm_defs_quake1::Quake1,
-            VmOptions {
-                backend: Backend::Interpreter,
-                cache_builtins: true,
-                ..VmOptions::default()
-            },
-        )
-        .expect("load real progs.dat");
-        let mut host = Host::with_api(&vm, None).expect("host");
-        vm.add_host_globals(host.host_global_offsets());
-        vm.prepare().expect("prepare");
+        let program = Program::parse(&progs).expect("parse real progs.dat");
+        let mut host = Host::with_api(&program, None).expect("host");
 
         // Classic fields resolve by name.
         for name in [
@@ -1221,15 +1067,13 @@ mod tests {
         assert_eq!(host.global("trace_fraction"), Value::Float(0.25));
 
         // A real QC run writes parms through host storage.
-        vm.run(&mut host, QcString::new("SetNewParms"), ())
-            .expect("SetNewParms")
-            .get::<()>()
-            .expect("void return");
+        let index = program.index("SetNewParms").expect("SetNewParms");
+        program.run(&mut host, index).expect("SetNewParms");
         assert_eq!(host.float_global("parm2").unwrap(), 100.0, "health");
         assert_eq!(host.float_global("parm4").unwrap(), 25.0, "shells");
 
         // Entity API works against the real progs field layout.
-        let spawned = host.spawn();
+        let spawned = host.spawn().unwrap();
         assert!(spawned > 1);
         assert!(host.alive(spawned));
         host.set(spawned, "classname", Value::String(QcString::new("test")));

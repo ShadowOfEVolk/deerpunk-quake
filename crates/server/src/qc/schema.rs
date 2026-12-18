@@ -1,9 +1,9 @@
 //! DPK1 layout metadata for the server-only `QuakeFields` component, derived
 //! from the progs' field defs. Inspector-only: no replication flags.
+use super::types::{FieldDef, VmScalarType, VmType};
 use deerpunk_engine_common::layout_meta::{
     ComponentRole, FieldFlags, FieldMeta, LayoutMeta, WireKind,
 };
-use qcvm::{FieldDef, VmScalarType, VmType};
 
 /// Word size of one VM scalar (native `f32`).
 const WORD: u32 = size_of::<f32>() as u32;
@@ -70,8 +70,8 @@ pub(super) fn layout(defs: &[FieldDef], width: usize) -> anyhow::Result<LayoutMe
 
 #[cfg(test)]
 mod tests {
+    use super::super::types::QcString;
     use super::*;
-    use qcvm::QcString;
 
     fn f(name: &str, offset: u16, ty: VmType) -> FieldDef {
         FieldDef {

@@ -12,8 +12,8 @@
 
 use std::num::NonZeroU64;
 
+use super::types::{FunctionIndex, QcString, Value, VmScalarType, VmType};
 use glam::Vec3;
-use qcvm::{Function, FunctionIndex, QcString, Value, VmScalarType, VmType};
 use quake_common::game::{Cmd, PlayerState};
 
 use super::{Host, Runtime};
@@ -142,9 +142,7 @@ impl Runtime {
     pub(crate) fn invoke(&mut self, name: &str, entity: usize, other: usize) -> anyhow::Result<()> {
         self.host.put("self", Value::Entity(handle(entity)));
         self.host.put("other", Value::Entity(handle(other)));
-        self.vm
-            .run(&mut self.host, QcString::new(name), ())?
-            .get::<()>()?;
+        self.vm.run_named(&mut self.host, name)?;
         self.drain_pending()
     }
 
@@ -162,7 +160,7 @@ impl Runtime {
         };
         self.host.put("self", Value::Entity(handle(entity)));
         self.host.put("other", Value::Entity(handle(other)));
-        self.vm.run(&mut self.host, index, ())?.get::<()>()?;
+        self.vm.run(&mut self.host, index)?;
         self.drain_pending()
     }
 
@@ -271,7 +269,7 @@ impl Runtime {
 
         for (i, kv) in entities.iter().enumerate() {
             let world = i == 0;
-            let id = if world { 0 } else { self.host.spawn() };
+            let id = if world { 0 } else { self.host.spawn()? };
             let spawnflags = float_pair(kv, "spawnflags");
             if !world && inhibited(skill, spawnflags) {
                 self.host.remove(id);
@@ -290,13 +288,7 @@ impl Runtime {
             }
             self.parse_keys(id, kv);
             let classname = self.host.s(id, "classname");
-            if !classname.is_empty()
-                && self
-                    .vm
-                    .functions()
-                    .get_by_name(&QcString::new(&classname))
-                    .is_ok()
-            {
+            if !classname.is_empty() && self.vm.index(&classname).is_some() {
                 self.invoke(&classname, id, 0)?;
             } else {
                 self.host.remove(id);
@@ -352,7 +344,7 @@ impl Runtime {
     /// such field (unknown BSP keys are dropped).
     fn field_type(&self, name: &str) -> Option<VmType> {
         self.vm
-            .field_defs()
+            .field_defs
             .iter()
             .find(|def| def.name.as_bytes() == Some(name.as_bytes()))
             .map(|def| def.type_.clone())
@@ -365,7 +357,7 @@ impl Runtime {
     fn connect_player(&mut self) -> anyhow::Result<()> {
         // The player slot is reserved by the host; a death respawn clears it.
         self.host.remove(PLAYER);
-        let id = self.host.spawn();
+        let id = self.host.spawn()?;
         debug_assert_eq!(id, PLAYER, "player must respawn into slot 1");
 
         for (i, parm) in self.parms.iter().enumerate() {
@@ -471,9 +463,7 @@ impl Runtime {
 
     /// Runs a progs function by name with the current `self`/`other` globals.
     fn run_name(&mut self, name: &str) -> anyhow::Result<()> {
-        self.vm
-            .run(&mut self.host, QcString::new(name), ())?
-            .get::<()>()?;
+        self.vm.run_named(&mut self.host, name)?;
         self.drain_pending()
     }
 
@@ -481,8 +471,8 @@ impl Runtime {
     /// missing or null, mirroring the engine's `if (fn)` guards).
     fn callback_index(&self, entity: usize, field: &str) -> Option<FunctionIndex> {
         match self.host.val(entity, field) {
-            Value::Function(Function::Index(index)) if index != FunctionIndex::NULL => Some(index),
-            Value::Function(Function::Index(_)) | Value::Function(Function::Host(_)) => {
+            Value::Function(index) if index != FunctionIndex::NULL => Some(index),
+            Value::Function(_) => {
                 log::debug!("[qc] {entity}.{field} is a null function; skipping");
                 None
             }
@@ -509,7 +499,7 @@ impl Runtime {
     }
 }
 
-/// Host entity id to qcvm handle (0 = world / `None`).
+/// Host entity id to QuakeC handle (0 = world / `None`).
 fn handle(id: usize) -> Option<NonZeroU64> {
     NonZeroU64::new(id as u64)
 }

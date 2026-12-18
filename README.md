@@ -157,7 +157,11 @@ code.
 
 ## License
 
-Private repository — no license is granted. Quake and its data remain the
-property of id Software; this project distributes none of it.
+Original source, including the in-tree Rust QuakeC v6 interpreter, is
+[MPL-2.0](LICENSES/MPL-2.0.txt). Physics and prediction are distributed under
+[GPL-2.0-or-later](LICENSES/GPL-2.0-or-later.txt). See [LICENSE](LICENSE) for
+the exact file boundaries and combined distribution requirements. The game
+libraries as a whole are **not MPL-only**. Game data and screenshots are not
+covered by the source licenses; supply your own `id1`.
 
 [deerpunk]: https://github.com/ShadowOfEVolk/deerpunk

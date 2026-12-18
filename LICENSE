@@ -1,0 +1,41 @@
+deerpunk-quake — source licensing
+
+Unless noted below or in an individual file, the original source code of
+this project, including its QuakeC v6 interpreter, is licensed as follows:
+
+This Source Code Form is subject to the terms of the Mozilla Public
+License, v. 2.0. If a copy of the MPL was not distributed with this
+file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+See LICENSES/MPL-2.0.txt. The Exhibit B notice is not applied.
+
+Physics and prediction
+----------------------
+The following files are distributed under GPL-2.0-or-later:
+
+  crates/server/src/qc/motion.rs
+  crates/server/src/qc/motion/*.rs
+  crates/common/src/predict.rs
+
+These Rust adaptations implement Quake movement, collision and prediction
+for Deerpunk (modified 2026-12-18). Original Quake engine sources:
+https://github.com/id-Software/Quake/tree/master/WinQuake
+(sv_phys.c, sv_move.c, sv_user.c and world.c).
+Copyright (C) 1996-1997 Id Software, Inc.
+
+This program is free software; you can redistribute it and/or modify it
+under the terms of the GNU General Public License as published by the Free
+Software Foundation; either version 2 of the License, or (at your option)
+any later version.
+
+This program is distributed in the hope that it will be useful, but
+WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
+or FITNESS FOR A PARTICULAR PURPOSE. See LICENSES/GPL-2.0-or-later.txt.
+
+Distribution
+------------
+The combined game libraries are not MPL-only. When distributing them with
+the GPL portions, comply with the GPL for the combined work and MPL 2.0
+section 3.3 for the covered files. Retain notices and supply corresponding
+source as required. This notice does not relicense the separate Deerpunk
+engine, third-party dependencies, Quake game data, trademarks or game imagery.

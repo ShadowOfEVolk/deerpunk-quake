@@ -1,72 +1,24 @@
 //! Classic id1 QuakeC builtins not handled by `host.rs`'s core table.
 //!
-//! Numbers, arg counts and types come from id1's `defs.qc`:
-//! `quake-updated-qc/defs.qc` (id1 GPL) cross-checked against
-//! `qcvm-defs-quake1` `BuiltinAddr` for the canonical number<->name map and
-//! `FieldAddr`/`GlobalAddr` for offsets. `host.rs` dispatches the numbers it
-//! implements first; everything else lands here.
+//! Numbers, arg counts and types come from id1's `defs.qc`
+//! (`quake-updated-qc/defs.qc`). `host.rs` dispatches the numbers it
+//! implements first; everything else lands here. No signature table: every
+//! argument is read through the checked accessors on [`BuiltinArgs`].
 
+use super::args::BuiltinArgs;
+use super::host::Host;
+use super::types::{EntityRef, QcString, Value};
+use super::words::Pool;
+use glam::Vec3;
 use std::num::NonZeroU64;
 
-use glam::Vec3;
-
-use qcvm::userdata::BuiltinArgs;
-use qcvm::{EntityRef, QcString, Signature, Type, Value};
-
-use super::host::Host;
 use quake_common::game::{Effect, Sound};
 
 const PI: f32 = std::f32::consts::PI;
 
-/// Signatures for the builtins implemented here. `None` = not ours (see host.rs).
-pub(super) fn signature(number: u32) -> Option<Signature> {
-    let sig = match number {
-        1 => Signature::fixed([Type::Vector]),
-        2 => Signature::fixed([Type::Entity, Type::Vector]),
-        3 => Signature::fixed([Type::Entity, Type::String]),
-        4 => Signature::fixed([Type::Entity, Type::Vector, Type::Vector]),
-        8 => Signature::fixed([
-            Type::Entity,
-            Type::Float,
-            Type::String,
-            Type::Float,
-            Type::Float,
-        ]),
-        16 => Signature::fixed([Type::Vector, Type::Vector, Type::Float, Type::Entity]),
-        17 => Signature::fixed([]),
-        18 => Signature::fixed([Type::Entity, Type::Field, Type::String]),
-        19 | 20 | 68 | 75 | 76 | 77 => Signature::fixed([Type::String]),
-        21 => Signature::fixed([Type::Entity, Type::String]),
-        22 => Signature::fixed([Type::Vector, Type::Float]),
-        28 | 29 | 30 | 34 | 49 => Signature::fixed([]),
-        32 => Signature::fixed([Type::Float, Type::Float]),
-        35 => Signature::fixed([Type::Float, Type::String]),
-        40 => Signature::fixed([Type::Entity]),
-        41 => Signature::fixed([Type::Vector]),
-        44 => Signature::fixed([Type::Entity, Type::Float]),
-        45 | 46 => Signature::fixed([Type::String]),
-        48 => Signature::fixed([Type::Vector, Type::Vector, Type::Float, Type::Float]),
-        51 => Signature::fixed([Type::Vector]),
-        52 | 53 | 54 | 55 | 56 | 57 => Signature::fixed([Type::Float, Type::Float]),
-        58 => Signature::fixed([Type::Float, Type::String]),
-        59 => Signature::fixed([Type::Float, Type::Entity]),
-        67 => Signature::fixed([Type::Float]),
-        69 => Signature::fixed([Type::Entity]),
-        70 => Signature::fixed([Type::String]),
-        72 => Signature::fixed([Type::String, Type::String]),
-        73 => Signature::fixed([Type::Entity, Type::String]),
-        74 => Signature::fixed([Type::Vector, Type::String, Type::Float, Type::Float]),
-        78 | 79 => Signature::fixed([Type::Entity]),
-        80 => Signature::fixed([Type::String]),
-        82 => Signature::fixed([Type::Float, Type::Float, Type::Float, Type::Float]),
-        _ => return None,
-    };
-    Some(sig)
-}
-
 /// Dispatch for the builtins implemented here. Never called for numbers in
 /// `host.rs`'s own table.
-pub(super) fn call(host: &mut Host, number: u32, args: BuiltinArgs<'_>) -> anyhow::Result<Value> {
+pub(super) fn call(host: &mut Host, number: u32, args: BuiltinArgs) -> anyhow::Result<Value> {
     match number {
         1 => {
             let (fwd, right, up) = angle_vectors(args.vector(0)?);
@@ -84,9 +36,9 @@ pub(super) fn call(host: &mut Host, number: u32, args: BuiltinArgs<'_>) -> anyho
             Ok(Value::Void)
         }
         3 => {
-            let name = str_arg(&args, 1);
+            let name = str_arg(&args, &host.words, 1);
             let ent = id_of(args.entity(0)?);
-            host.set(ent, "model", Value::String(QcString::new(&name)));
+            host.set(ent, "model", Value::String(args.string(&host.words, 1)?));
             let idx = host.push_model(&name)?;
             host.set(ent, "modelindex", Value::Float(idx as f32));
             if let Some(index) = name.strip_prefix('*').and_then(|n| n.parse::<usize>().ok()) {
@@ -118,7 +70,7 @@ pub(super) fn call(host: &mut Host, number: u32, args: BuiltinArgs<'_>) -> anyho
         8 => {
             let ent = id_of(args.entity(0)?);
             let chan = args.float(1)? as i32;
-            let name = str_arg(&args, 2);
+            let name = str_arg(&args, &host.words, 2);
             let volume = args.float(3)?;
             let attenuation = args.float(4)?;
             host.push_sound(Sound {
@@ -150,11 +102,11 @@ pub(super) fn call(host: &mut Host, number: u32, args: BuiltinArgs<'_>) -> anyho
         }
         17 => Ok(Value::Entity(entity(1))),
         18 => find(host, &args),
-        19 => Ok(string_ret(str_arg(&args, 0))),
+        19 => Ok(Value::String(args.string(&host.words, 0)?)),
         20 => {
-            let name = str_arg(&args, 0);
+            let name = str_arg(&args, &host.words, 0);
             host.push_model(&name)?;
-            Ok(string_ret(name))
+            Ok(Value::String(args.string(&host.words, 0)?))
         }
         21 => Ok(Value::Void), // client-only console command
         22 => findradius(host, &args),
@@ -184,7 +136,7 @@ pub(super) fn call(host: &mut Host, number: u32, args: BuiltinArgs<'_>) -> anyho
         }
         35 => {
             let style = args.float(0)? as usize;
-            host.set_style(style, str_arg(&args, 1))?;
+            host.set_style(style, str_arg(&args, &host.words, 1))?;
             Ok(Value::Void)
         }
         40 => {
@@ -203,7 +155,7 @@ pub(super) fn call(host: &mut Host, number: u32, args: BuiltinArgs<'_>) -> anyho
             }))
         }
         45 => {
-            let v = match str_arg(&args, 0).as_str() {
+            let v = match str_arg(&args, &host.words, 0).as_str() {
                 "skill" => host.skill(),
                 // singleplayer: deathmatch/coop/teamplay/etc are all off
                 _ => 0.0,
@@ -246,20 +198,20 @@ pub(super) fn call(host: &mut Host, number: u32, args: BuiltinArgs<'_>) -> anyho
             host.movetogoal(self_id, args.float(0)?);
             Ok(Value::Void)
         }
-        68 => Ok(string_ret(str_arg(&args, 0))),
+        68 => Ok(Value::String(args.string(&host.words, 0)?)),
         69 => Ok(Value::Void), // static/brush effect only
         70 => {
-            host.change_map(str_arg(&args, 0))?;
+            host.change_map(str_arg(&args, &host.words, 0))?;
             Ok(Value::Void)
         }
         72 => Ok(Value::Void),
         73 => {
-            host.set_message(str_arg(&args, 1))?;
+            host.set_message(str_arg(&args, &host.words, 1))?;
             Ok(Value::Void)
         }
         74 => {
             let pos = args.vector(0)?;
-            let name = str_arg(&args, 1);
+            let name = str_arg(&args, &host.words, 1);
             let volume = args.float(2)?;
             let attenuation = args.float(3)?;
             host.push_sound(Sound {
@@ -273,14 +225,12 @@ pub(super) fn call(host: &mut Host, number: u32, args: BuiltinArgs<'_>) -> anyho
             Ok(Value::Void)
         }
         75 => {
-            let name = str_arg(&args, 0);
+            let name = str_arg(&args, &host.words, 0);
             host.push_model(&name)?;
-            Ok(string_ret(name))
+            Ok(Value::String(args.string(&host.words, 0)?))
         }
-        76 | 77 => Ok(string_ret(str_arg(&args, 0))),
-        78 => Ok(Value::Void), // coop-only respawn parms; singleplayer keeps state
-        79 => Ok(Value::Void),
-        80 => Ok(string_ret(String::new())),
+        76 | 77 => Ok(Value::String(args.string(&host.words, 0)?)),
+        80 => Ok(Value::String(QcString::new(""))),
         82 => Ok(Value::Void),
         n => anyhow::bail!("builtin #{n} not implemented"),
     }
@@ -288,27 +238,16 @@ pub(super) fn call(host: &mut Host, number: u32, args: BuiltinArgs<'_>) -> anyho
 
 /// `find` semantics: return the first alive entity after `start` whose field
 /// `fld` equals `match`; `world` (0) when nothing more matches.
-fn find(host: &Host, args: &BuiltinArgs<'_>) -> anyhow::Result<Value> {
+fn find(host: &Host, args: &BuiltinArgs) -> anyhow::Result<Value> {
     let start = id_of(args.entity(0)?);
-    let Some(name) = field_name(args.field(1)?.offset) else {
-        return Ok(Value::Entity(None));
-    };
-    let str_match = args.string_bytes(2).ok().flatten();
-    let float_match = if str_match.is_none() {
-        Some(args.float(2)?)
-    } else {
-        None
-    };
-    for id in (start.saturating_add(1))..=host.len() {
+    let field = usize::from(args.field(1)?.offset);
+    let needle = args.string_bytes(&host.words, 2)?.unwrap_or_default();
+    for id in start.saturating_add(1)..host.len() {
         if !host.alive(id) {
             continue;
         }
-        let val = host.val(id, name);
-        let hit = match &str_match {
-            Some(bytes) => matches_value_string(&val, bytes),
-            None => matches_value_float(&val, float_match.unwrap_or(f32::NAN)),
-        };
-        if hit {
+        let word = host.edicts.read(id, field);
+        if host.words.bytes(word.0) == Some(needle) {
             return Ok(Value::Entity(entity(id)));
         }
     }
@@ -317,7 +256,7 @@ fn find(host: &Host, args: &BuiltinArgs<'_>) -> anyhow::Result<Value> {
 
 /// `findradius`: chain together every alive entity within `rad` of `org` via the
 /// `.chain` field and return the head (world when none).
-fn findradius(host: &mut Host, args: &BuiltinArgs<'_>) -> anyhow::Result<Value> {
+fn findradius(host: &mut Host, args: &BuiltinArgs) -> anyhow::Result<Value> {
     let org = args.vector(0)?;
     let rad = args.float(1)?;
     let r2 = rad * rad;
@@ -408,83 +347,6 @@ fn vectoangles(v: Vec3) -> Vec3 {
     Vec3::new(pitch, yaw, 0.0)
 }
 
-/// The `fld` argument of `find` is a field *offset* into an entity; map it back
-/// to the `progdefs.q1` field name so Host can read it. Unknown (invalid) → `None`.
-fn field_name(offset: u16) -> Option<&'static str> {
-    Some(match offset {
-        0 => "modelindex",
-        7 => "ltime",
-        8 => "movetype",
-        9 => "solid",
-        10 => "origin",
-        13 => "oldorigin",
-        16 => "velocity",
-        19 => "angles",
-        22 => "avelocity",
-        25 => "punchangle",
-        28 => "classname",
-        29 => "model",
-        30 => "frame",
-        31 => "skin",
-        32 => "effects",
-        33 => "mins",
-        36 => "maxs",
-        39 => "size",
-        48 => "health",
-        49 => "frags",
-        50 => "weapon",
-        51 => "weaponmodel",
-        52 => "weaponframe",
-        53 => "currentammo",
-        54 => "ammo_shells",
-        55 => "ammo_nails",
-        56 => "ammo_rockets",
-        57 => "ammo_cells",
-        58 => "items",
-        59 => "takedamage",
-        60 => "chain",
-        61 => "deadflag",
-        62 => "view_ofs",
-        65 => "button0",
-        66 => "button1",
-        67 => "button2",
-        68 => "impulse",
-        69 => "fixangle",
-        70 => "v_angle",
-        73 => "idealpitch",
-        74 => "netname",
-        75 => "enemy",
-        76 => "flags",
-        77 => "colormap",
-        78 => "team",
-        79 => "max_health",
-        80 => "teleport_time",
-        81 => "armortype",
-        82 => "armorvalue",
-        83 => "waterlevel",
-        84 => "watertype",
-        85 => "ideal_yaw",
-        86 => "yaw_speed",
-        87 => "aiment",
-        88 => "goalentity",
-        89 => "spawnflags",
-        90 => "target",
-        91 => "targetname",
-        92 => "dmg_take",
-        93 => "dmg_save",
-        94 => "dmg_inflictor",
-        95 => "owner",
-        96 => "movedir",
-        99 => "message",
-        100 => "sounds",
-        101 => "noise",
-        102 => "noise1",
-        103 => "noise2",
-        104 => "noise3",
-        _ => return None,
-    })
-}
-
 fn id_of(ent: EntityRef) -> usize {
     ent.map(|e| e.get() as usize).unwrap_or(0)
 }
@@ -501,33 +363,20 @@ fn bool_f(b: bool) -> f32 {
     }
 }
 
-fn str_arg(args: &BuiltinArgs<'_>, index: usize) -> String {
-    args.string_bytes(index)
+/// Lossy UTF-8 read of a string argument for host APIs that want a `String`.
+fn str_arg(args: &BuiltinArgs, pool: &Pool, index: usize) -> String {
+    args.string_bytes(pool, index)
         .ok()
         .flatten()
         .map(|b| String::from_utf8_lossy(b).into_owned())
         .unwrap_or_default()
 }
 
-fn string_ret(s: String) -> Value {
-    Value::String(QcString::new(&s))
-}
-
-fn matches_value_string(v: &Value, bytes: &[u8]) -> bool {
-    matches!(v, Value::String(q) if q.as_bytes() == Some(bytes))
-}
-
-fn matches_value_float(v: &Value, f: f32) -> bool {
-    matches!(v, Value::Float(g) if *g == f)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glam::Vec3;
 
-    /// Every builtin number we claim to handle has a signature, and the
-    /// vector/rotation math matches known Quake reference values.
+    /// The vector/rotation math matches known Quake reference values.
     #[test]
     fn angles_are_quake_standard() {
         // Quake's AngleVectors for yaw 90 (no pitch/roll):
@@ -553,35 +402,5 @@ mod tests {
         // Straight up -> pitch +90.
         let angles = vectoangles(Vec3::new(0.0, 0.0, 1.0));
         assert!((angles - Vec3::new(90.0, 0.0, 0.0)).length() < 1e-5);
-    }
-
-    #[test]
-    fn every_unhandled_builtin_has_a_signature() {
-        let ours = [
-            1, 2, 3, 4, 8, 16, 17, 18, 19, 20, 21, 22, 28, 29, 30, 32, 34, 35, 40, 41, 44, 45, 46,
-            48, 49, 51, 52, 53, 54, 55, 56, 57, 58, 59, 67, 68, 69, 70, 72, 73, 74, 75, 76, 77, 78,
-            79, 80, 82,
-        ];
-        for n in ours {
-            assert!(signature(n).is_some(), "builtin #{n} missing signature");
-        }
-        // host.rs owns these: do not also claim them here.
-        for n in [
-            6, 7, 9, 10, 11, 12, 13, 14, 15, 23, 24, 25, 26, 27, 31, 36, 37, 38, 43, 47, 81,
-        ] {
-            assert!(
-                signature(n).is_none(),
-                "builtin #{n} duplicated from host.rs"
-            );
-        }
-    }
-
-    #[test]
-    fn field_names_for_searched_fields_exist() {
-        // Offsets are byte-granular, so every implemented name resolves.
-        for off in [10, 28, 29, 48, 60, 88, 99] {
-            assert!(field_name(off).is_some(), "field offset {off} missing");
-        }
-        assert!(field_name(1_000).is_none());
     }
 }

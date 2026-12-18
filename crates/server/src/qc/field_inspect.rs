@@ -1,15 +1,15 @@
 //! The inspector reads live server fields, but string and function handles
 //! need the current VM to turn them into human-readable values.
+use super::types::{FieldDef, Value, VmScalarType, VmType};
 use deerpunk_engine_common::layout_meta::{encode, layout_to_json_schema, LayoutMeta, WireKind};
 use deerpunk_engine_sdk::{ComponentRegisterDesc, EngineApi};
-use qcvm::{Function, Value, VmScalarType, VmType};
 use serde_json::{json, Value as Json};
 use std::ffi::c_void;
 
 pub(super) fn register(
     api: &EngineApi,
     layout: &LayoutMeta,
-    defs: &[qcvm::FieldDef],
+    defs: &[FieldDef],
 ) -> anyhow::Result<u64> {
     let meta = encode(layout);
     let mut schema = layout_to_json_schema(layout);
@@ -60,15 +60,13 @@ fn snapshot(rt: &super::Runtime, entity: u64) -> Option<Json> {
                 Value::Float(f) => json!(f),
                 Value::String(s) => json!(s.to_string_lossy().unwrap_or_default()),
                 Value::Entity(e) => json!(format!("Entity #{}", e.map_or(0, |e| e.get()))),
-                Value::Function(Function::Index(i)) if i.0 == 0 => json!(""),
-                Value::Function(Function::Index(i)) => rt
+                Value::Function(i) if i.0 == 0 => json!(""),
+                Value::Function(i) => rt
                     .vm
-                    .functions()
-                    .get_by_index(i.0)
-                    .ok()
+                    .functions
+                    .get(i.0 as usize)
                     .and_then(|def| def.name.to_string_lossy())
                     .map_or_else(|| json!(format!("Function #{}", i.0)), |name| json!(name)),
-                Value::Function(Function::Host(_)) => json!("<host>"),
                 Value::Field(f) => json!(f.offset),
                 _ => Json::Null,
             }

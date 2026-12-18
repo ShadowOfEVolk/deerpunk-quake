@@ -1,5 +1,6 @@
 [package]
 name = "quake-common"
+license = "MPL-2.0 AND GPL-2.0-or-later"
 version = "0.2.0"
 edition = "2021"
 
