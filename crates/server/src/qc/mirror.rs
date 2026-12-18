@@ -2,11 +2,15 @@
 use super::Runtime;
 use crate::inspection::{self, MirrorState, QuakeEdict};
 use deerpunk_engine_sdk::EngineApi;
+use glam::Vec3;
 use quake_common::replica::QuakeModel;
 
 pub(super) struct Mirror {
     link: QuakeEdict,
     state: MirrorState,
+    /// World-space AABB bounds whose PVS zones were last pushed to the engine
+    /// for this edict's Flecs entity; `None` when never pushed / invisible.
+    zones: Option<(Vec3, Vec3)>,
 }
 
 impl Runtime {
@@ -27,6 +31,7 @@ impl Runtime {
             let link = QuakeEdict::new(slot, generation, host.classname(slot));
             let path = host.string_field(slot, "model");
             let visible = slot != 0 && !path.is_empty();
+            let bounds = visible.then(|| (host.v(slot, "absmin"), host.v(slot, "absmax")));
             let state = MirrorState {
                 origin: host.v(slot, "origin"),
                 angles: host.v(slot, "angles"),
@@ -44,7 +49,7 @@ impl Runtime {
             };
             if entry
                 .as_ref()
-                .is_some_and(|m| m.link == link && m.state == state)
+                .is_some_and(|m| m.link == link && m.state == state && m.zones == bounds)
             {
                 continue;
             }
@@ -69,7 +74,30 @@ impl Runtime {
                 inspection::identify(api, id, link);
             }
             inspection::update(api, id, &state);
-            *entry = Some(Mirror { link, state });
+            if bounds != entry.as_ref().and_then(|m| m.zones) {
+                if let (Some(map), Some((mn, mx))) = (host.map.as_ref(), bounds) {
+                    // Zero-based zone ids for all non-solid leaves touching the
+                    // world AABB; empty membership clears the restriction.
+                    // Degenerate bounds (point entities) stay unfiltered.
+                    if mn.x < mx.x && mn.y < mx.y && mn.z < mx.z {
+                        map.leafs_touching_box(
+                            mn.to_array(),
+                            mx.to_array(),
+                            &mut self.leaf_stack,
+                            &mut self.touched_zones,
+                        )
+                        .map_err(anyhow::Error::msg)?;
+                    } else {
+                        self.touched_zones.clear();
+                    }
+                    api.visibility.set_zones(id, &self.touched_zones)?;
+                }
+            }
+            *entry = Some(Mirror {
+                link,
+                state,
+                zones: bounds,
+            });
         }
         Ok(())
     }

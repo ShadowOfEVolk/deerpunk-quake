@@ -210,10 +210,6 @@ impl Actors {
     pub fn tick(&mut self, api: &EngineApi, dt: f32) {
         self.state.tick(api, dt);
     }
-
-    pub fn clear(&mut self, api: &EngineApi) {
-        self.state.clear(api);
-    }
 }
 
 impl Default for Actors {
@@ -527,50 +523,6 @@ impl State {
                 });
             }
         }
-    }
-
-    fn clear(&mut self, api: &EngineApi) {
-        // Replicated entities are not ours to destroy; detach the MDL group.
-        for (world, _) in self.mdl_ents.drain() {
-            if api.client_world.is_alive(world) {
-                api.client_world.remove(world, MultiMesh3D::index());
-            }
-        }
-        // SPR groups live on replicated entities: detach only, never destroy.
-        for e in self.spr_ents.drain(..) {
-            if api.client_world.is_alive(e.world) {
-                api.client_world.remove(e.world, MultiMesh3D::index());
-            }
-        }
-        if let Some(ent) = self.view_model.take() {
-            destroy(api, ent.world);
-        }
-        for f in self.fx.drain(..) {
-            destroy(api, f.world);
-        }
-        if let Some(q) = self.quad.take() {
-            // Drop the pin so the shared quad's slot is reclaimed; a fresh
-            // quad is re-created (and re-pinned) on the next update.
-            api.mesh.unpin(q);
-        }
-        self.fx_dot.release(api);
-        for m in self.models.values() {
-            api.mesh.unpin(m.handle);
-            for group in m.groups.borrow().values() {
-                api.materials.release(group[0].material.0);
-            }
-        }
-        for m in self.sprites.values() {
-            for u in &m.frames {
-                if u.mat.0 != 0 {
-                    api.materials.release(u.mat.0);
-                }
-            }
-        }
-        self.models.clear();
-        self.pose_pages.clear();
-        self.sprites.clear();
-        self.view_model_name.clear();
     }
 }
 
@@ -937,16 +889,6 @@ impl FxDots {
         } else {
             self.mats[i % self.mats.len()]
         }
-    }
-
-    fn release(&mut self, api: &EngineApi) {
-        for &m in &self.mats {
-            if m.0 != 0 {
-                api.materials.release(m.0);
-            }
-        }
-        self.mats.clear();
-        self.ready = false;
     }
 }
 

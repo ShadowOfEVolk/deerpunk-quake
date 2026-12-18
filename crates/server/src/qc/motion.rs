@@ -31,6 +31,8 @@ mod move_physics;
 mod step_ai;
 
 #[cfg(test)]
+mod ride_tests;
+#[cfg(test)]
 mod testmap;
 
 use bsp::{Trace, TraceWorld};
@@ -40,21 +42,17 @@ use super::{Host, Runtime};
 
 /// The single player entity id (matches the host's entity numbering).
 const PLAYER: usize = 1;
-/// Vertical speed of a jump, units/s (id1 `client.qc` value).
-const JUMP_VELOCITY: f32 = 270.0;
 /// Swim-up speed for the jump key in water (id1 `cl_upspeed`).
 const UP_SPEED: f32 = 200.0;
 /// Idle sink speed in water (id1 `SV_WaterMove`).
 const DRIFT_DOWN: f32 = 60.0;
-/// Air-control speed cap (id1 `SV_AirAccelerate`).
-const AIR_CAP: f32 = 30.0;
 /// Scales the normalized -1..1 cmd axes to Quake's wish speed (`sv_maxspeed`).
 const MOVE_SCALE: f32 = 320.0;
 
 use move_physics::{
     FL_ONGROUND, FL_WATERJUMP, MOVETYPE_BOUNCE, MOVETYPE_FLY, MOVETYPE_FLYMISSILE, MOVETYPE_NOCLIP,
     MOVETYPE_NONE, MOVETYPE_PUSH, MOVETYPE_STEP, MOVETYPE_TOSS, MOVETYPE_WALK, SV_ACCELERATE,
-    SV_EDGEFRICTION, SV_FRICTION, SV_MAXSPEED, SV_STOPSPEED,
+    SV_FRICTION, SV_MAXSPEED,
 };
 
 /// A deferred touch/blocked callback (see module docs).
@@ -105,7 +103,7 @@ impl TraceWorld for Host {
     }
     fn brush_model(&self, id: usize) -> Option<usize> {
         // Quake brush entities carry `model "*N"`; `*N` indexes `Map::models`.
-        let name = Host::s(self, id, "model");
+        let name = self.string_field(id, "model");
         let n = name.strip_prefix('*')?.parse::<usize>().ok()?;
         let len = self.map.as_ref()?.models.len();
         (n < len).then_some(n)
@@ -286,6 +284,69 @@ impl Runtime {
         Ok(())
     }
 
+    /// Capture collision geometry at the same instant as the player's ACK.
+    /// Render replicas are interpolated in the past and cannot serve as hulls.
+    pub(super) fn prediction_brushes(&self, frame: &mut quake_common::game::PlayerState) {
+        use quake_common::game::{BrushState, MAX_BRUSHES};
+
+        let host = &self.host;
+        let origin = host.origin(PLAYER);
+        let ground = if frame.grounded {
+            host.ent(PLAYER, "groundentity")
+        } else {
+            0
+        };
+        // Cover a quarter second at full run speed, plus the player hull.
+        const RANGE: f32 = 112.0;
+        let mut nearest = [(f32::INFINITY, 0usize); MAX_BRUSHES];
+        for id in 2..host.len() {
+            if !host.alive(id) || host.solid(id) != move_physics::SOLID_BSP {
+                continue;
+            }
+            let relative = origin - host.origin(id);
+            let gap = (host.mins(id) - relative)
+                .max(relative - host.maxs(id))
+                .max(Vec3::ZERO);
+            // Never evict the actual support, even in a cluster of doors.
+            let distance = if id == ground {
+                -1.0
+            } else {
+                gap.length_squared()
+            };
+            if distance > RANGE * RANGE || distance >= nearest[MAX_BRUSHES - 1].0 {
+                continue;
+            }
+            let index = nearest.partition_point(|&(d, _)| d <= distance);
+            nearest[index..].rotate_right(1);
+            nearest[index] = (distance, id);
+        }
+        // Pushers run in edict order, not proximity order.
+        nearest.sort_unstable_by_key(|&(_, id)| id);
+        let brushes = nearest.into_iter().filter_map(|(_, id)| {
+            if id == 0 {
+                return None;
+            }
+            host.brush_model(id).map(|model| (id, model as u32))
+        });
+        for (out, (id, model)) in frame.brushes.iter_mut().zip(brushes) {
+            if id == ground {
+                frame.ground_model = model;
+            }
+            let remaining = host.f(id, "nextthink") - host.f(id, "ltime");
+            let velocity = if host.f(id, "movetype") as i32 == MOVETYPE_PUSH {
+                host.v(id, "velocity")
+            } else {
+                Vec3::ZERO
+            };
+            *out = BrushState {
+                model,
+                origin: host.origin(id).to_array(),
+                velocity: velocity.to_array(),
+                move_time: if remaining > 0.0 { remaining } else { f32::MAX },
+            };
+        }
+    }
+
     /// One server physics tick: mirrors `SV_Physics` (motion part).  Runs the
     /// player first (id 1), then entity movers in id order; calls touch and
     /// blocked callbacks; advances `time`.
@@ -349,12 +410,23 @@ impl Runtime {
             MOVETYPE_WALK => {
                 let inwater = move_physics::check_water(&mut self.host, PLAYER);
                 let jumps = self.host.f(PLAYER, "flags") as i32 & FL_WATERJUMP;
-                if !inwater && jumps == 0 {
-                    move_physics::add_gravity(&mut self.host, PLAYER, dt);
-                }
                 move_physics::check_stuck(&mut self.host, PLAYER);
-                self.player_input(cmd, dt)?;
-                move_physics::walk_move(&mut self.host, PLAYER, dt);
+                let alive = self.host.f(PLAYER, "health") > 0.0;
+                if !inwater && jumps == 0 && alive {
+                    move_physics::player_move(&mut self.host, PLAYER, cmd, dt);
+                } else {
+                    if jumps != 0 {
+                        let dir = self.host.v(PLAYER, "movedir");
+                        self.host
+                            .set_vec(PLAYER, "velocity", Vec3::new(dir.x, dir.y, 0.0));
+                    } else if !inwater {
+                        move_physics::add_gravity(&mut self.host, PLAYER, dt);
+                    } else if alive {
+                        let (sy, cy) = cmd.angles[1].to_radians().sin_cos();
+                        self.water_move(cmd, Vec3::new(cy, sy, 0.0), Vec3::new(sy, -cy, 0.0), dt)?;
+                    }
+                    move_physics::walk_move(&mut self.host, PLAYER, dt);
+                }
             }
             MOVETYPE_TOSS | MOVETYPE_BOUNCE => {
                 move_physics::toss_physics(&mut self.host, PLAYER, dt);
@@ -367,54 +439,6 @@ impl Runtime {
             }
             other => anyhow::bail!("physics: bad player movetype {other}"),
         }
-        Ok(())
-    }
-
-    /// Engine `SV_ClientThink`: turn the input cmd into a velocity, mirroring
-    /// `SV_AirMove`, `SV_WaterMove`, `SV_UserFriction`, `SV_Accelerate`,
-    /// `SV_AirAccelerate` and the QC jump (as a fallback when the QC did not
-    /// already jump).
-    fn player_input(&mut self, cmd: &Cmd, dt: f32) -> anyhow::Result<()> {
-        let flags = self.host.f(PLAYER, "flags") as i32;
-        let waterlevel = self.host.f(PLAYER, "waterlevel");
-
-        // Jump: the QC's `PlayerPreThink` handles this when it sees
-        // `button1`; doing it here too is a no-op then (it cleared
-        // `FL_ONGROUND` first), and covers the case where the QC never ran.
-        if cmd.jump && flags & FL_ONGROUND != 0 && waterlevel == 0.0 {
-            let mut v = self.host.v(PLAYER, "velocity");
-            v.z = JUMP_VELOCITY;
-            self.host.set(PLAYER, "velocity", Value::Vector(v));
-            self.host
-                .set(PLAYER, "flags", Value::Float((flags & !FL_ONGROUND) as f32));
-        }
-
-        if self.host.f(PLAYER, "flags") as i32 & FL_WATERJUMP != 0 {
-            // auto-swim-out: velocity follows the QC-set movedir
-            let md = self.host.v(PLAYER, "movedir");
-            self.host.set(
-                PLAYER,
-                "velocity",
-                Value::Vector(Vec3::new(md.x, md.y, 0.0)),
-            );
-            return Ok(());
-        }
-        // Dead players don't steer (velocity stays until the movetype changes).
-        if self.host.f(PLAYER, "health") <= 0.0 {
-            return Ok(());
-        }
-
-        let mt = self.host.f(PLAYER, "movetype") as i32;
-        let yaw = cmd.angles[1] * std::f32::consts::PI / 180.0;
-        let (sy, cy) = yaw.sin_cos();
-        let forward = Vec3::new(cy, sy, 0.0);
-        let right = Vec3::new(sy, -cy, 0.0);
-
-        if waterlevel >= 2.0 && mt != MOVETYPE_NOCLIP {
-            self.water_move(cmd, forward, right, dt)?;
-            return Ok(());
-        }
-        self.air_move(cmd, mt, forward, right, dt)?;
         Ok(())
     }
 
@@ -458,100 +482,109 @@ impl Runtime {
         }
         Ok(())
     }
+}
 
-    /// `SV_AirMove` (+ `SV_UserFriction`, `SV_Accelerate`, `SV_AirAccelerate`,
-    /// `SV_Accelerate`-noclip branch).
-    fn air_move(
-        &mut self,
-        cmd: &Cmd,
-        mt: i32,
-        forward: Vec3,
-        right: Vec3,
-        dt: f32,
-    ) -> anyhow::Result<()> {
-        let oldflags = self.host.f(PLAYER, "flags") as i32;
-        let onground = oldflags & FL_ONGROUND != 0;
+/// QUAKE_ID1=<id1 dir> cargo test -p quake-server wall_slide -- --ignored
+#[cfg(test)]
+#[test]
+#[ignore = "requires the original e1m1 and progs.dat in QUAKE_ID1"]
+fn wall_slide_matches_prediction_with_delayed_ack() {
+    use deerpunk_engine_common::network::{UserCmd, AXIS_FORWARD, AXIS_SIDE};
+    use quake_common::{game::unpack_cmd, predict::Prediction};
 
-        let mut wishvel = forward * (cmd.forward * MOVE_SCALE) + right * (cmd.right * MOVE_SCALE);
-        if mt != MOVETYPE_WALK && cmd.jump {
-            wishvel.z += UP_SPEED;
+    let id1 = std::env::var("QUAKE_ID1").expect("set QUAKE_ID1 to the id1 directory");
+    let vfs = quake_common::Vfs::open(std::path::Path::new(&id1)).unwrap();
+    let progs = vfs.read("progs.dat").unwrap();
+    let bsp = vfs.read("maps/e1m1.bsp").unwrap();
+    let palette = vfs.read("gfx/palette.lmp").unwrap();
+    let client_map = Map::parse(&bsp, &palette).unwrap();
+    let origin = Vec3::new(616.8717, 720.03125, 104.0004);
+    for right in [0.0, 1.0, -1.0] {
+        let mut rt = Runtime::load(&progs).unwrap();
+        rt.start(Map::parse(&bsp, &palette).unwrap(), "e1m1", 0.0)
+            .unwrap();
+        rt.host.set(PLAYER, "origin", Value::Vector(origin));
+        rt.host.set(PLAYER, "velocity", Value::Vector(Vec3::ZERO));
+        let mut cmd = UserCmd {
+            yaw: -802.26715,
+            pitch: 41.94049,
+            duration_us: 16_667,
+            ..UserCmd::default()
+        };
+        let dt = cmd.duration_secs();
+        let mut states = vec![rt.tick(&unpack_cmd(&cmd), dt).unwrap()];
+        let mut history = Vec::new();
+        let mut pred = Prediction::default();
+        cmd.axes[AXIS_FORWARD] = 1.0;
+        cmd.axes[AXIS_SIDE] = right;
+        for seq in 1..=18u32 {
+            cmd.sequence = seq;
+            history.push(cmd);
+            let mut state = rt.tick(&unpack_cmd(&cmd), dt).unwrap();
+            state.ack = seq;
+            let baseline = &states[seq.saturating_sub(3) as usize];
+            let eye = pred.update(&client_map, baseline, seq + 1, |id| {
+                history.get(id as usize - 1).copied()
+            });
+            let drift = Vec3::from(eye).distance(Vec3::from(state.eye));
+            assert!(
+                drift < 0.01,
+                "side={right} seq={seq}: {eye:?} vs {:?}",
+                state.eye
+            );
+            states.push(state);
         }
-        let mut wishspeed = wishvel.length();
-        if wishspeed > SV_MAXSPEED {
-            wishvel *= SV_MAXSPEED / wishspeed;
-            wishspeed = SV_MAXSPEED;
-        }
-
-        if mt == MOVETYPE_NOCLIP {
-            self.host.set(PLAYER, "velocity", Value::Vector(wishvel));
-            return Ok(());
-        }
-
-        if onground {
-            // extra friction when the leading edge runs over a dropoff
-            let vel = self.host.v(PLAYER, "velocity");
-            let horiz = Vec3::new(vel.x, vel.y, 0.0);
-            let speed = horiz.length();
-            if speed > 0.0 {
-                let dir = horiz / speed;
-                let origin = self.host.v(PLAYER, "origin");
-                let start = Vec3::new(
-                    origin.x + dir.x * 16.0,
-                    origin.y + dir.y * 16.0,
-                    origin.z + self.host.v(PLAYER, "mins").z,
-                );
-                let stop = start - Vec3::new(0.0, 0.0, 34.0);
-                let tr = bsp::sv_move(
-                    &self.host,
-                    start,
-                    Vec3::ZERO,
-                    Vec3::ZERO,
-                    stop,
-                    true,
-                    PLAYER,
-                );
-                let friction = if tr.fraction == 1.0 {
-                    SV_FRICTION * SV_EDGEFRICTION
-                } else {
-                    SV_FRICTION
-                };
-                let control = speed.max(SV_STOPSPEED);
-                let newspeed = (speed - dt * control * friction).max(0.0);
-                let k = newspeed / speed;
-                self.host.set(
-                    PLAYER,
-                    "velocity",
-                    Value::Vector(Vec3::new(vel.x * k, vel.y * k, vel.z)),
-                );
-            }
-            let dir = if wishspeed > 0.0 {
-                wishvel.normalize_or_zero()
-            } else {
-                Vec3::ZERO
-            };
-            let v = self.host.v(PLAYER, "velocity");
-            let addspeed = wishspeed - v.dot(dir);
-            if addspeed > 0.0 {
-                let accel = (SV_ACCELERATE * dt * wishspeed).min(addspeed);
-                self.host
-                    .set(PLAYER, "velocity", Value::Vector(v + dir * accel));
-            }
-        } else {
-            // air control: only a fraction of the wish speed applies
-            let wishspd = wishspeed.min(AIR_CAP);
-            let dir = if wishspeed > 0.0 {
-                wishvel.normalize_or_zero()
-            } else {
-                Vec3::ZERO
-            };
-            let v = self.host.v(PLAYER, "velocity");
-            let addspeed = wishspd - v.dot(dir);
-            if addspeed > 0.0 {
-                let accel = (SV_ACCELERATE * wishspd * dt).min(addspeed);
-                self.host
-                    .set(PLAYER, "velocity", Value::Vector(v + dir * accel));
-            }
-        }
-        Ok(())
+        let feet = rt.host.v(PLAYER, "origin");
+        assert!((feet.x - origin.x).abs() > 1.0, "no slide: {feet}");
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires the original e1m1 and progs.dat in QUAKE_ID1"]
+fn tap_stays_stopped_when_moving_ack_arrives() {
+    use deerpunk_engine_common::network::{UserCmd, AXIS_FORWARD};
+    use quake_common::{game::unpack_cmd, predict::Prediction};
+
+    let id1 = std::env::var("QUAKE_ID1").unwrap();
+    let vfs = quake_common::Vfs::open(std::path::Path::new(&id1)).unwrap();
+    let mut rt = Runtime::load(&vfs.read("progs.dat").unwrap()).unwrap();
+    let bsp = vfs.read("maps/e1m1.bsp").unwrap();
+    let palette = vfs.read("gfx/palette.lmp").unwrap();
+    // Never use the server's post-spawn map as the prediction fixture.
+    let client_map = Map::parse(&bsp, &palette).unwrap();
+    rt.start(Map::parse(&bsp, &palette).unwrap(), "e1m1", 0.0)
+        .unwrap();
+    let input = |sequence| {
+        let mut cmd = UserCmd {
+            sequence,
+            duration_us: 16_667,
+            yaw: 90.,
+            ..Default::default()
+        };
+        cmd.axes[AXIS_FORWARD] = if sequence == 1 { 1. } else { 0. };
+        cmd
+    };
+    let mut tick = |seq| {
+        let cmd = input(seq);
+        let mut frame = rt.tick(&unpack_cmd(&cmd), cmd.duration_secs()).unwrap();
+        frame.ack = seq;
+        frame
+    };
+    for _ in 0..10 {
+        tick(0);
+    }
+    let start = tick(0);
+    let moving = tick(1);
+    assert!(moving.velocity[1] > 0.);
+    for seq in 2..13 {
+        tick(seq);
+    }
+    let stopped = tick(13);
+    assert_eq!(stopped.velocity[1], 0.);
+    let mut pred = Prediction::default();
+    let before = pred.update(&client_map, &start, 14, |seq| Some(input(seq)));
+    let after = pred.update(&client_map, &moving, 15, |seq| Some(input(seq)));
+    assert_eq!(before, after);
+    assert_eq!(after, stopped.eye);
 }

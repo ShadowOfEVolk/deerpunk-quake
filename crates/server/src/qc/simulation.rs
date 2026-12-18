@@ -14,6 +14,7 @@ use std::num::NonZeroU64;
 
 use super::types::{FunctionIndex, QcString, Value, VmScalarType, VmType};
 use glam::Vec3;
+use quake_common::bsp::CONTENTS_SOLID;
 use quake_common::game::{Cmd, PlayerState};
 
 use super::{Host, Runtime};
@@ -57,33 +58,14 @@ impl Runtime {
         self.map_name = name.to_owned();
         let mut map = map;
         let entities = std::mem::take(&mut map.entities);
-        // Hull zero uses render nodes and leaf indices on disk, not clipnodes.
-        let base = map.clipnodes.len() as i32;
-        for node in &map.nodes {
-            map.clipnodes.push(quake_common::bsp::ClipNode {
-                plane: node.plane,
-                children: node.children.map(|child| {
-                    if child >= 0 {
-                        base + child
-                    } else {
-                        map.leafs
-                            .get((!child) as usize)
-                            .map_or(-2, |leaf| leaf.contents)
-                    }
-                }),
-            });
-        }
-        for model in &mut map.models {
-            if model.headnodes[0] >= 0 {
-                model.headnodes[0] += base;
-            }
-        }
         self.host.map = Some(map);
         self.host.models.truncate(1);
         self.host.models.push(format!("maps/{name}.bsp"));
         self.host.styles.clear();
         self.player_spawned = false;
         self.dead_since = -1.0;
+        // The engine invalidates player selections on `configure` (new map).
+        self.player_zone = None;
 
         // Engine globals for the new level (vanilla `SV_SpawnServer`).
         // progdefs.q1 itself has no `skill` global; set it only when the
@@ -135,6 +117,50 @@ impl Runtime {
             }
         }
         self.player_state()
+    }
+
+    /// Push the player's PVS zone to the engine on eye-leaf change. A solid
+    /// leaf, a leaf without vis data, or no tree clears the player's PVS
+    /// (fail-open, like Quake's no-vis behavior).
+    pub(crate) fn sync_player_zone(&mut self, api: &deerpunk_engine_sdk::EngineApi) {
+        let Some(map) = self.host.map.as_ref() else {
+            return;
+        };
+        let eye = self.host.v(PLAYER, "origin") + self.host.v(PLAYER, "view_ofs");
+        let zone = map
+            .leaf_at(eye.to_array())
+            .filter(|&l| l != 0)
+            .filter(|&l| {
+                map.leafs
+                    .get(l)
+                    .is_some_and(|leaf| leaf.contents != CONTENTS_SOLID && leaf.vis_row.is_some())
+            })
+            .map(|l| (l - 1) as u32);
+        if self.player_zone == Some(zone) {
+            return;
+        }
+        let res = match zone {
+            Some(z) => api.visibility.set_player_zone(0, z),
+            None => api.visibility.clear_player_pvs(0),
+        };
+        match res {
+            Ok(()) => self.player_zone = Some(zone),
+            Err(e) => log::warn!("[quake-sv] player PVS zone: {e}"),
+        }
+    }
+
+    /// Forget the cached player zone so the next sync re-pushes it.
+    pub(crate) fn invalidate_player_zone(&mut self) {
+        self.player_zone = None;
+    }
+
+    /// Flecs entity mirroring the player edict, once `PutClientInServer` ran.
+    pub(crate) fn player_entity(&self) -> Option<u64> {
+        if self.player_spawned {
+            self.host.edicts.entity(PLAYER)
+        } else {
+            None
+        }
     }
 
     /// Runs a progs function by name with `self`/`other` set (entity 0 is the
@@ -429,6 +455,7 @@ impl Runtime {
         let vel = self.host.v(PLAYER, "velocity");
         frame.velocity = [vel.x, vel.y, vel.z];
         frame.grounded = self.host.f(PLAYER, "flags") as i32 & FL_ONGROUND_BIT != 0;
+        self.prediction_brushes(&mut frame);
         frame.health = self.host.f(PLAYER, "health");
         frame.armor = self.host.f(PLAYER, "armorvalue");
         frame.ammo = self.host.f(PLAYER, "currentammo");

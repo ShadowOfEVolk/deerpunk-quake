@@ -121,8 +121,6 @@ struct ClientState {
     loaded_map: Option<String>,
     /// Last map that failed to load: don't retry-spin until sv_map changes.
     failed_map: Option<String>,
-    /// Engine destroyed the client scene: release render state next frame.
-    needs_unload: bool,
     /// Map requested via `map` cmd but not yet announced by `sv_map`.
     pending_map: Option<String>,
     /// True once a listen map has been requested (either path); suppresses
@@ -163,7 +161,6 @@ impl Default for ClientState {
             map: None,
             loaded_map: None,
             failed_map: None,
-            needs_unload: false,
             pending_map: None,
             started: false,
             cam: None,
@@ -296,18 +293,13 @@ fn write_camera(api: &EngineApi, st: &mut ClientState) {
 /// Load (or switch to) the wanted map once in game; park the camera on the
 /// map's spawn point until the first server frame arrives.
 fn drive_map_load(api: &EngineApi, st: &mut ClientState) {
+    // sv_map may already name the new map while the old scene is still live.
+    if st.loaded_map.is_some() || !api.net.in_game() {
+        return;
+    }
     let want = wanted_map(api);
-    if st.loaded_map == want && !st.needs_unload {
+    if want == st.failed_map {
         return;
-    }
-    if want.is_some() && want == st.failed_map {
-        return;
-    }
-    if st.needs_unload {
-        st.needs_unload = false;
-        render::unload_map(api);
-        st.loaded_map = None;
-        st.map = None;
     }
     // Between `map <new>` and `sv_map` catching up, the old map is stale:
     // wait instead of reloading the old one.
@@ -316,7 +308,7 @@ fn drive_map_load(api: &EngineApi, st: &mut ClientState) {
             return;
         }
     }
-    let Some(name) = want.filter(|_| api.net.in_game()) else {
+    let Some(name) = want else {
         return;
     };
     if st.vfs.is_none() {
@@ -375,7 +367,6 @@ fn start_listen_map(api: &EngineApi, st: &mut ClientState, name: &str) {
     }
     log::info!("[quake-cl] listen map '{name}' starting");
     st.pending_map = Some(name.to_string());
-    st.needs_unload = st.loaded_map.is_some();
     st.started = true;
 }
 
@@ -385,7 +376,7 @@ fn exchange_and_dispatch(api: &EngineApi, st: &mut ClientState, cmd: &mut Cmd, d
     let Some(client) = st.client.as_mut() else {
         return;
     };
-    let frame = match client.exchange(cmd) {
+    let frame = match client.exchange(cmd, dt) {
         Ok(f) => f,
         Err(e) => {
             log::error!("[quake-cl] exchange: {e}");
@@ -588,11 +579,13 @@ fn drive_game(api: &'static EngineApi, st: &mut ClientState, dt: f32) {
     }
 
     exchange_and_dispatch(api, st, &mut cmd, dt);
-    if let (Some(map), Some(frame), Some(client)) = (&st.map, &st.frame, &st.client) {
-        st.predicted_eye = Some(
-            st.prediction
-                .update(map, frame, &cmd, client.sequence(), dt),
-        );
+    if let (Some(map), Some(frame)) = (&st.map, &st.frame) {
+        let eye = st
+            .prediction
+            .update(map, frame, api.net.usercmd_outgoing(), |seq| {
+                api.net.usercmd_lookup(seq)
+            });
+        st.predicted_eye = Some(eye);
     }
     // The Overlay may have flipped pause or snapped angles through `cmd`.
     st.paused = cmd.paused;
@@ -745,7 +738,7 @@ pub extern "C" fn client_pre_render(delta_time: f32) {
             }
             state.effects.clear();
             actors.tick(api, dt);
-            render::sync_brushes(api, state, &st.entities);
+            render::sync_brushes(api, state, &st.entities, st.prediction.ground_brush());
         }
         write_camera(api, st);
         if let (Some(cam), Some(map)) = (st.cam, st.map.as_ref()) {
@@ -754,9 +747,8 @@ pub extern "C" fn client_pre_render(delta_time: f32) {
     });
 }
 
-/// The host destroyed every client entity (disconnect, reconnect, map
-/// switch). Only gamelib state is touched here; engine calls wait for the
-/// next frame, which releases the old map's uploaded state.
+/// The host already destroyed the scene and reclaimed its render handles.
+/// Drop our backing storage without releasing potentially recycled IDs.
 #[no_mangle]
 pub extern "C" fn client_scene_flushed() {
     with_state(|st| {
@@ -765,19 +757,18 @@ pub extern "C" fn client_scene_flushed() {
         st.entities.clear();
         st.client = None;
         st.cam_entity = 0;
-        st.needs_unload = st.loaded_map.is_some();
+        render::scene_flushed();
+        st.loaded_map = None;
+        st.failed_map = None;
+        st.map = None;
         st.frame = None;
         st.spectator_cam = None;
         st.paused = false;
+        st.actors = None;
+        st.overlay = None;
         if let Some(api) = st.api {
-            if let Some(a) = &mut st.actors {
-                a.clear(api);
-            }
             if let Some(a) = &mut st.audio {
                 a.clear(api);
-            }
-            if let Some(ov) = &mut st.overlay {
-                ov.clear(api);
             }
         }
     });

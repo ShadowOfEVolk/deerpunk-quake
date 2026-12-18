@@ -192,8 +192,42 @@ impl Map {
         let textures = Self::parse_textures(r, lumps[LUMP_TEXTURES], palette)?;
         let nodes = Self::parse_nodes(r, lumps[LUMP_NODES])?;
         let leafs = Self::parse_leafs(r, lumps[LUMP_LEAFS], lump(LUMP_VISIBILITY))?;
-        let clipnodes = Self::parse_clipnodes(r, lumps[LUMP_CLIPNODES])?;
-        let models = Self::parse_models(r, lumps[LUMP_MODELS])?;
+        let mut clipnodes = Self::parse_clipnodes(r, lumps[LUMP_CLIPNODES], nodes.len())?;
+        let mut models = Self::parse_models(r, lumps[LUMP_MODELS])?;
+        // BSP29 stores the point hull in the render tree. Normalize it once
+        // so both movement contexts trace the same floor for edge friction.
+        let base = clipnodes.len() as i32;
+        for node in &nodes {
+            let mut children = node.children;
+            for child in &mut children {
+                if *child < 0 {
+                    let leaf = leafs
+                        .get((!*child) as usize)
+                        .ok_or("invalid point hull leaf")?;
+                    if leaf.contents >= 0 {
+                        return Err("invalid point hull contents".into());
+                    }
+                    *child = leaf.contents;
+                } else if (*child as usize) < nodes.len() {
+                    *child += base;
+                } else {
+                    return Err("invalid point hull child".into());
+                }
+            }
+            clipnodes.push(ClipNode {
+                plane: node.plane,
+                children,
+            });
+        }
+        for model in &mut models {
+            let root = &mut model.headnodes[0];
+            if *root >= 0 && !nodes.is_empty() {
+                if *root as usize >= nodes.len() {
+                    return Err("invalid point hull root".into());
+                }
+                *root += base;
+            }
+        }
         let entities = parse_entities(
             std::str::from_utf8(lump(LUMP_ENTITIES)).map_err(|_| "entities not UTF-8")?,
         );
@@ -257,6 +291,91 @@ impl Map {
         leaf_at_in(&self.nodes, &self.planes, p)
     }
 
+    /// Writes all non-solid BSP leaves whose volume an AABB touches to `out`
+    /// as zero-based PVS zone ids (leaf id - 1; solid leaf 0 excluded),
+    /// walking the world node tree. Conservative: a box straddling a plane
+    /// visits both sides. Reuses `stack` across calls; a malformed tree (out
+    /// of range node/plane/leaf, or a cycle — at most `nodes.len()` node
+    /// pops) is an error, never a partial result.
+    pub fn leafs_touching_box(
+        &self,
+        mins: [f32; 3],
+        maxs: [f32; 3],
+        stack: &mut Vec<usize>,
+        out: &mut Vec<u32>,
+    ) -> Result<(), String> {
+        stack.clear();
+        out.clear();
+        if self.nodes.is_empty() {
+            return Ok(());
+        }
+        let result = self.collect_zones(mins, maxs, stack, out);
+        if result.is_err() {
+            out.clear();
+        }
+        result
+    }
+
+    fn collect_zones(
+        &self,
+        mins: [f32; 3],
+        maxs: [f32; 3],
+        stack: &mut Vec<usize>,
+        out: &mut Vec<u32>,
+    ) -> Result<(), String> {
+        stack.push(0usize);
+        let mut pops = 0usize;
+        while let Some(idx) = stack.pop() {
+            pops += 1;
+            if pops > self.nodes.len() {
+                return Err("malformed BSP: node tree cycle".to_string());
+            }
+            let node = self
+                .nodes
+                .get(idx)
+                .ok_or_else(|| format!("malformed BSP: node {idx} out of range"))?;
+            let pl = self
+                .planes
+                .get(node.plane)
+                .ok_or_else(|| format!("malformed BSP: plane {} out of range", node.plane))?;
+            // Box projection extremes onto the plane normal: corners pick
+            // min or max per axis sign.
+            let (mut lo, mut hi) = (0.0f32, 0.0f32);
+            for a in 0..3 {
+                let (lo_n, hi_n) = if pl.normal[a] < 0.0 {
+                    (maxs[a], mins[a])
+                } else {
+                    (mins[a], maxs[a])
+                };
+                lo += pl.normal[a] * lo_n;
+                hi += pl.normal[a] * hi_n;
+            }
+            let d = pl.dist;
+            for (side, &child) in node.children.iter().enumerate() {
+                // children[0] = front (dot >= dist): the box reaches the
+                // front half-space when its max projection does.
+                let reaches = if side == 0 { hi >= d } else { lo <= d };
+                if !reaches {
+                    continue;
+                }
+                if child >= 0 {
+                    stack.push(child as usize);
+                } else {
+                    let leaf = (!child) as usize;
+                    let contents = self
+                        .leafs
+                        .get(leaf)
+                        .ok_or_else(|| format!("malformed BSP: leaf {leaf} out of range"))?
+                        .contents;
+                    if leaf != 0 && contents != CONTENTS_SOLID {
+                        out.push((leaf - 1) as u32);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// PVS check; conservative `true` when either row is missing.
     pub fn leaf_visible(&self, from: usize, to: usize) -> bool {
         let Some(row) = self.leafs.get(from).and_then(|l| l.vis_row.as_ref()) else {
@@ -310,9 +429,13 @@ impl Map {
         Ok(out)
     }
 
-    fn parse_clipnodes(r: Reader, (off, size): (usize, usize)) -> Result<Vec<ClipNode>, String> {
+    fn parse_clipnodes(
+        r: Reader,
+        (off, size): (usize, usize),
+        point_nodes: usize,
+    ) -> Result<Vec<ClipNode>, String> {
         let n = size / 8;
-        let mut out = Vec::with_capacity(n);
+        let mut out = Vec::with_capacity(n + point_nodes);
         for i in 0..n {
             let o = off + i * 8;
             out.push(ClipNode {
@@ -346,7 +469,10 @@ impl Map {
         vis: &[u8],
     ) -> Result<Vec<Leaf>, String> {
         let n = size / 28;
-        let row_bytes = if n == 0 { 0 } else { (n + 7) / 8 };
+        // Leaf 0 is the shared solid leaf and never carries a vis row: the
+        // rows cover leaves 1..n, so count is n - 1 (multiple-of-8 maps get
+        // the exact byte count and never bleed into the next row).
+        let row_bytes = if n <= 1 { 0 } else { (n - 1 + 7) / 8 };
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
             let o = off + i * 28;
@@ -1133,11 +1259,176 @@ mod tests {
     }
 
     #[test]
+    fn edge_probe_uses_render_leaves_not_the_player_hull() {
+        let mut b = BspBuilder::new();
+        b.nodes.push(Node {
+            plane: 0,
+            children: [-2, -1],
+            first_face: 0,
+            num_faces: 1,
+        });
+        let map = Map::parse(&b.build(), &PALETTE).unwrap();
+        let above = [32., 32., 24.03125];
+        assert_eq!(map.hull_contents(0, 0, above), CONTENTS_EMPTY);
+        assert_eq!(map.hull_contents(0, 1, above), CONTENTS_SOLID);
+        let start = glam::Vec3::from(above);
+        let zero = glam::Vec3::ZERO;
+        let trace =
+            crate::physics::move_world(&map, start, zero, zero, start - glam::Vec3::Z * 34.);
+        assert!(!trace.startsolid && trace.fraction < 1.0);
+    }
+
+    #[test]
     fn vis_decompression_literals_and_zeros() {
         // Nonzero bytes are literals; 0,count is a zero run of `count`.
         let src = [0xAA, 0, 2, 0xBB, 0xCC, 0xDD];
         let out = decompress_vis(&src, 6);
         assert_eq!(out, [0xAA, 0, 0, 0xBB, 0xCC, 0xDD]);
+    }
+
+    #[test]
+    fn pvs_rows_count_leafs_minus_solid() {
+        // 17 leafs = solid leaf 0 + 16 rows: row_bytes must be exactly 2
+        // (ceil((n-1)/8)); the old ceil(n/8) would give 3 and bleed the next
+        // row into every decompressed row on multiple-of-8 maps.
+        let mut b = BspBuilder::new();
+        b.leafs = (0..17)
+            .map(|i| {
+                if i == 0 {
+                    (CONTENTS_SOLID, -1, 0, 0)
+                } else {
+                    (CONTENTS_EMPTY, (i - 1) * 3, 0, 0)
+                }
+            })
+            .collect();
+        b.marks = Vec::new();
+        // Row for leaf k (1..=16) sets exactly bit k-1, byte (k-1)/8.
+        b.vis = (1..=16u32)
+            .flat_map(|k| {
+                // The zero byte is a one-byte run in BSP visibility data.
+                let bit = 1u8 << ((k - 1) % 8);
+                if k <= 8 {
+                    [bit, 0, 1]
+                } else {
+                    [0, 1, bit]
+                }
+            })
+            .collect();
+        let map = Map::parse(&b.build(), &PALETTE).unwrap();
+        assert_eq!(map.leafs.len(), 17);
+        for (k, leaf) in map.leafs[1..].iter().enumerate() {
+            let row = leaf.vis_row.as_ref().expect("row");
+            assert_eq!(row.len(), 2, "leaf {}: exact row bytes", k + 1);
+            assert!(map.leaf_visible(k + 1, k + 1), "leaf {} sees itself", k + 1);
+            if k + 1 > 1 {
+                assert!(!map.leaf_visible(k + 1, 1), "leaf {} bit 0 clear", k + 1);
+            }
+            // Padding bit 16 (byte 2) is never referenced.
+            assert!(!map.leaf_visible(k + 1, 17));
+        }
+        assert!(!map.leaf_visible(16, 1), "leaf 16's row is [0, 0x80]");
+        assert!(map.leaf_visible(16, 16));
+    }
+
+    #[test]
+    fn leafs_touching_box_walks_world_tree() {
+        let mut b = BspBuilder::new();
+        // Plane 0 (z=24) splits: front -> leaf 1 (empty), back -> leaf 2 (solid).
+        b.nodes = vec![Node {
+            plane: 0,
+            children: [-2, -3], // !1, !2
+            first_face: 0,
+            num_faces: 0,
+        }];
+        b.leafs = vec![
+            (CONTENTS_SOLID, -1, 0, 0),
+            (CONTENTS_EMPTY, -1, 0, 0),
+            (CONTENTS_SKY, -1, 0, 0),
+        ];
+        let map = Map::parse(&b.build(), &PALETTE).unwrap();
+        let mut stack = Vec::new();
+        let mut zones = Vec::new();
+        let mut probe = |map: &Map, mins, maxs, stack: &mut Vec<usize>, zones: &mut Vec<u32>| {
+            map.leafs_touching_box(mins, maxs, stack, zones).unwrap();
+            zones.clone()
+        };
+        // Fully above the plane: only the front leaf, zero-based zone id.
+        assert_eq!(
+            probe(
+                &map,
+                [0.0, 0.0, 26.0],
+                [64.0, 64.0, 48.0],
+                &mut stack,
+                &mut zones
+            ),
+            [0]
+        );
+        // Straddling: conservative both-sides visit, solid leaf 0 excluded.
+        assert_eq!(
+            probe(
+                &map,
+                [0.0, 0.0, 0.0],
+                [64.0, 64.0, 48.0],
+                &mut stack,
+                &mut zones
+            ),
+            [0, 1]
+        );
+        // Boundary-touching box (max == plane dist) conservatively includes the front leaf.
+        assert_eq!(
+            probe(
+                &map,
+                [0.0, 0.0, 0.0],
+                [64.0, 64.0, 24.0],
+                &mut stack,
+                &mut zones
+            ),
+            [0, 1]
+        );
+        // Fully below: only the back leaf.
+        assert_eq!(
+            probe(
+                &map,
+                [0.0, 0.0, 0.0],
+                [64.0, 64.0, 10.0],
+                &mut stack,
+                &mut zones
+            ),
+            [1]
+        );
+    }
+
+    #[test]
+    fn leafs_touching_box_rejects_cycles() {
+        let mut b = BspBuilder::new();
+        // Node 0 front -> node 1, node 1 front -> node 0: a cycle.
+        b.nodes = vec![
+            Node {
+                plane: 0,
+                children: [1, -3],
+                first_face: 0,
+                num_faces: 0,
+            },
+            Node {
+                plane: 0,
+                children: [0, -2],
+                first_face: 0,
+                num_faces: 0,
+            },
+        ];
+        b.leafs = vec![
+            (CONTENTS_SOLID, -1, 0, 0),
+            (CONTENTS_EMPTY, -1, 0, 0),
+            (CONTENTS_EMPTY, -1, 0, 0),
+        ];
+        let map = Map::parse(&b.build(), &PALETTE).unwrap();
+        let mut stack = Vec::new();
+        let mut zones = Vec::new();
+        assert!(map
+            .leafs_touching_box([0.0, 0.0, 0.0], [64.0, 64.0, 48.0], &mut stack, &mut zones)
+            .is_err());
+        // Error, not partial: nothing was appended.
+        assert!(zones.is_empty());
     }
 
     #[test]

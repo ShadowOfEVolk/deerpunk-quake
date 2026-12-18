@@ -3,7 +3,7 @@
 //! CPU-composites a 320x200 RGBA page ([`hud`]) from the gfx.wad atlas
 //! ([`gfx`]) and shows it as a camera-following fullscreen quad ([`canvas`]).
 //! Lifecycle is lazy: assets load on first [`Overlay::update`], the GPU
-//! canvas spawns once, and [`Overlay::clear`] drops everything (idempotent).
+//! canvas spawns once and is dropped wholesale on a scene flush.
 //!
 //! Pause ownership: [`Overlay::update`] only READS `cmd.paused` (ClientPlay
 //! owns toggling it via Esc) and clears it when the user picks Resume / starts
@@ -138,14 +138,5 @@ impl Overlay {
                 None
             }
         }
-    }
-
-    /// Destroy the HUD entity + material and drop cached assets. Idempotent.
-    pub fn clear(&mut self, api: &EngineApi) {
-        if let Some(c) = self.canvas.take() {
-            c.clear(api);
-        }
-        self.assets = None;
-        self.hud = Hud::default();
     }
 }

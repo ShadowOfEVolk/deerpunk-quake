@@ -2,11 +2,8 @@
 //!
 //! World queries go through the sibling `bsp` module's `TraceWorld`/`sv_move`;
 //! entity fields go through the `Phys` trait (wired to the real host entity
-//! table and to the test `Mini`). Player input motion (SV_ClientThink /
-//! AirMove / WaterMove / friction / accelerate / jump) is handled above this
-//! module by the wiring agent.
-
-use std::f32::consts::PI;
+//! table and to the test `Mini`). `ServerMove` connects the shared player
+//! movement to these queries and QuakeC contact events.
 
 use glam::Vec3;
 use quake_common::bsp::{CONTENTS_EMPTY, CONTENTS_SOLID, CONTENTS_WATER};
@@ -15,6 +12,7 @@ use super::bsp::sv_move;
 pub(super) use super::bsp::{
     Trace, TraceWorld, SOLID_BBOX, SOLID_BSP, SOLID_NOT, SOLID_SLIDEBOX, SOLID_TRIGGER,
 };
+use quake_common::pmove::{self, clip_velocity, MoveContext, PlayerMove};
 
 // ---------------------------------------------------------------------------
 // constants
@@ -42,15 +40,11 @@ pub(super) const FL_ITEM: i32 = 4096;
 
 pub(super) const SV_GRAVITY: f32 = 800.0;
 pub(super) const SV_FRICTION: f32 = 4.0;
-pub(super) const SV_STOPSPEED: f32 = 100.0;
-pub(super) const SV_EDGEFRICTION: f32 = 2.0;
 pub(super) const SV_MAXSPEED: f32 = 320.0;
 pub(super) const SV_ACCELERATE: f32 = 10.0;
 pub(super) const SV_MAXVELOCITY: f32 = 2000.0;
 
 pub(super) const STEPSIZE: f32 = 18.0;
-pub(super) const STOP_EPSILON: f32 = 0.1;
-pub(super) const MAX_CLIP_PLANES: usize = 5;
 
 // ---------------------------------------------------------------------------
 // entity abstraction
@@ -278,29 +272,6 @@ pub(super) fn impact<P: Phys>(p: &mut P, e1: usize, e2: usize) {
 // movement primitives
 // ---------------------------------------------------------------------------
 
-/// SV_ClipVelocity; `blocked` bits: 1 = floor (normal.z > 0), 2 = step/wall
-/// (normal.z == 0).
-pub(super) fn clip_velocity(in_v: Vec3, normal: Vec3, overbounce: f32) -> (Vec3, u8) {
-    let mut blocked: u8 = 0;
-    if normal.z > 0.0 {
-        blocked |= 1;
-    }
-    if normal.z == 0.0 {
-        blocked |= 2;
-    }
-    let backoff = in_v.dot(normal) * overbounce;
-    let mut out = Vec3::ZERO;
-    for i in 0..3 {
-        let change = normal[i] * backoff;
-        let mut o = in_v[i] - change;
-        if o > -STOP_EPSILON && o < STOP_EPSILON {
-            o = 0.0;
-        }
-        out[i] = o;
-    }
-    (out, blocked)
-}
-
 /// SV_PushEntity: move by `push`, relink, and impact whatever was hit.
 pub(super) fn push_entity<P: Phys>(p: &mut P, id: usize, push: Vec3) -> Trace {
     let end = p.origin(id) + push;
@@ -314,239 +285,105 @@ pub(super) fn push_entity<P: Phys>(p: &mut P, id: usize, push: Vec3) -> Trace {
     tr
 }
 
-/// SV_FlyMove: bump-slide the entity along its velocity for `time`.
-///
-/// Returns blocked bits (1 = floor, 2 = wall/step; 3/7 = dead stop). The last
-/// wall trace is stored in `steptrace` for SV_WallFriction.
-pub(super) fn fly_move<P: Phys>(
+/// The VM queues touches until the move completes, so only push traces
+/// need to publish an intermediate origin for trigger overlap tests.
+struct ServerMove<'a, P> {
+    world: &'a mut P,
+    id: usize,
+}
+
+impl<P: Phys> MoveContext for ServerMove<'_, P> {
+    fn trace(&self, start: Vec3, end: Vec3) -> Trace {
+        let p = &*self.world;
+        sv_move(
+            p,
+            start,
+            p.mins(self.id),
+            p.maxs(self.id),
+            end,
+            false,
+            self.id,
+        )
+    }
+
+    fn edge_trace(&self, start: Vec3, end: Vec3) -> Trace {
+        sv_move(
+            self.world,
+            start,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            end,
+            true,
+            self.id,
+        )
+    }
+
+    fn can_stand(&self, entity: usize) -> bool {
+        entity == 0 || self.world.solid(entity) == SOLID_BSP
+    }
+
+    fn contact(&mut self, trace: &Trace, relink: bool) {
+        if relink {
+            self.world.set_vec(self.id, "origin", trace.end);
+            link(self.world, self.id, true);
+        }
+        if trace.entity != 0 {
+            impact(self.world, self.id, trace.entity);
+        }
+    }
+}
+
+fn run_move<P: Phys, R>(
     p: &mut P,
     id: usize,
-    time: f32,
-    steptrace: &mut Option<Trace>,
-) -> u8 {
-    let mut original = p.vec(id, "velocity");
-    let primal = original;
-    let mut velocity = original;
-    let mut numplanes = 0usize;
-    let mut planes = [Vec3::ZERO; MAX_CLIP_PLANES];
-    let mut blocked: u8 = 0;
-    let mut time_left = time;
-
-    for _bump in 0..4 {
-        if velocity == Vec3::ZERO {
-            break;
-        }
-        let end = p.origin(id) + time_left * velocity;
-        let trace = sv_move(p, p.origin(id), p.mins(id), p.maxs(id), end, false, id);
-
-        if trace.allsolid {
-            // trapped in another solid
-            p.set_vec(id, "velocity", Vec3::ZERO);
-            return 3;
-        }
-
-        if trace.fraction > 0.0 {
-            // covered some distance
-            p.set_vec(id, "origin", trace.end);
-            original = velocity;
-            numplanes = 0;
-        }
-
-        if trace.fraction == 1.0 {
-            break; // moved the entire distance
-        }
-
-        // World hits (entity 0) still count as floor/wall for blocked/ONGROUND,
-        // but have no QC entity to impact.
-        if trace.normal.z > 0.7 {
-            blocked |= 1; // floor
-            if trace.entity == 0 || p.solid(trace.entity) == SOLID_BSP {
-                let mut flags = p.num(id, "flags") as i32;
-                flags |= FL_ONGROUND;
-                p.set_num(id, "flags", flags as f32);
-                p.set_ent(id, "groundentity", trace.entity);
-            }
-        }
-        if trace.normal.z == 0.0 {
-            blocked |= 2; // step/wall
-            *steptrace = Some(trace);
-        }
-
-        if trace.entity != 0 {
-            impact(p, id, trace.entity);
-            if !p.alive(id) {
-                break; // removed by the impact function
-            }
-        }
-
-        time_left -= time_left * trace.fraction;
-
-        if numplanes >= MAX_CLIP_PLANES {
-            p.set_vec(id, "velocity", Vec3::ZERO);
-            return 3;
-        }
-
-        planes[numplanes] = trace.normal;
-        numplanes += 1;
-
-        // modify original velocity so it parallels all of the clip planes
-        let mut i = 0usize;
-        loop {
-            let (nv, _) = clip_velocity(original, planes[i], 1.0);
-            let mut j = 0usize;
-            while j < numplanes {
-                if j != i && nv.dot(planes[j]) < 0.0 {
-                    break;
-                }
-                j += 1;
-            }
-            if j == numplanes {
-                velocity = nv;
-                break;
-            }
-            i += 1;
-            if i >= numplanes {
-                // go along the crease of two planes
-                if numplanes != 2 {
-                    p.set_vec(id, "velocity", Vec3::ZERO);
-                    return 7;
-                }
-                let dir = planes[0].cross(planes[1]);
-                let d = dir.dot(original);
-                velocity = dir * d;
-                break;
-            }
-        }
-        p.set_vec(id, "velocity", velocity);
-
-        // if the new velocity is against the primal velocity, stop dead
-        if velocity.dot(primal) <= 0.0 {
-            velocity = Vec3::ZERO;
-            p.set_vec(id, "velocity", Vec3::ZERO);
-            return blocked;
-        }
-    }
-
-    p.set_vec(id, "velocity", velocity);
-    blocked
-}
-
-/// SV_WalkMove (player): forward move, then try stepping up onto an obstacle.
-pub(super) fn walk_move<P: Phys>(p: &mut P, id: usize, dt: f32) {
-    let mut flags = p.num(id, "flags") as i32;
-    let oldonground = flags & FL_ONGROUND != 0;
-    flags &= !FL_ONGROUND;
-    p.set_num(id, "flags", flags as f32);
-    let oldorg = p.origin(id);
-    let oldvel = p.vec(id, "velocity");
-
-    let mut steptrace = None;
-    let mut clip = fly_move(p, id, dt, &mut steptrace);
-    if clip & 2 == 0 {
-        return; // moved fine
-    }
-    if !oldonground && p.num(id, "waterlevel") == 0.0 {
-        return; // don't stair up while jumping
-    }
-    if p.num(id, "movetype") as i32 != MOVETYPE_WALK {
-        return;
-    }
-    if p.num(id, "flags") as i32 & FL_WATERJUMP != 0 {
-        return;
-    }
-
-    let nosteporg = p.origin(id);
-    let nostepvel = p.vec(id, "velocity");
-
-    // try moving up and forward to go up a step
-    p.set_vec(id, "origin", oldorg); // back to start
-    let upmove = Vec3::new(0.0, 0.0, STEPSIZE);
-    let downmove = Vec3::new(0.0, 0.0, -STEPSIZE + oldvel.z * dt);
-    push_entity(p, id, upmove); // move up
-    let mut vel = p.vec(id, "velocity");
-    vel.x = oldvel.x;
-    vel.y = oldvel.y;
-    vel.z = 0.0;
-    p.set_vec(id, "velocity", vel);
-
-    clip = fly_move(p, id, dt, &mut steptrace);
-
-    if clip != 0 {
-        let o = p.origin(id);
-        if (oldorg.x - o.x).abs() < 0.03125 && (oldorg.y - o.y).abs() < 0.03125 {
-            clip = try_unstick(p, id, oldvel);
-        }
-    }
-
-    if clip & 2 != 0 {
-        if let Some(st) = steptrace.as_ref() {
-            wall_friction(p, id, st);
-        }
-    }
-
-    let downtrace = push_entity(p, id, downmove); // move down
-    if downtrace.normal.z > 0.7 {
-        if p.solid(downtrace.entity) == SOLID_BSP || downtrace.entity == 0 {
-            let mut f = p.num(id, "flags") as i32;
-            f |= FL_ONGROUND;
-            p.set_num(id, "flags", f as f32);
-            p.set_ent(id, "groundentity", downtrace.entity);
-        }
+    run: impl FnOnce(&mut ServerMove<'_, P>, &mut PlayerMove) -> R,
+) -> R {
+    let flags = p.num(id, "flags") as i32;
+    let mut state = PlayerMove {
+        origin: p.origin(id),
+        velocity: p.vec(id, "velocity"),
+        ground: (flags & FL_ONGROUND != 0).then(|| p.ent_num(id, "groundentity")),
+    };
+    let result = run(&mut ServerMove { world: p, id }, &mut state);
+    p.set_vec(id, "origin", state.origin);
+    p.set_vec(id, "velocity", state.velocity);
+    if let Some(ground) = state.ground {
+        p.set_ent(id, "groundentity", ground);
+        p.set_num(id, "flags", (flags | FL_ONGROUND) as f32);
     } else {
-        p.set_vec(id, "origin", nosteporg);
-        p.set_vec(id, "velocity", nostepvel);
+        p.set_num(id, "flags", (flags & !FL_ONGROUND) as f32);
     }
+    result
 }
 
-/// SV_WallFriction: shave the tangential velocity against a stepped wall using
-/// the player's forward view yaw.
-pub(super) fn wall_friction<P: Phys>(p: &mut P, id: usize, step: &Trace) {
-    let yaw = p.vec(id, "v_angle").y * PI / 180.0;
-    let forward = Vec3::new(yaw.cos(), yaw.sin(), 0.0);
-    let mut d = step.normal.dot(forward);
-    d += 0.5;
-    if d >= 0.0 {
-        return;
-    }
-    let i = step.normal.dot(p.vec(id, "velocity"));
-    let into = step.normal * i;
-    let side = p.vec(id, "velocity") - into;
-    let mut vel = p.vec(id, "velocity");
-    vel.x = side.x * (1.0 + d);
-    vel.y = side.y * (1.0 + d);
-    p.set_vec(id, "velocity", vel);
+pub(super) fn player_move<P: Phys>(p: &mut P, id: usize, cmd: &quake_common::game::Cmd, dt: f32) {
+    let scale = p.num(id, "gravity");
+    let gravity = if scale == 0.0 {
+        SV_GRAVITY
+    } else {
+        scale * SV_GRAVITY
+    };
+    run_move(p, id, |ctx, state| {
+        pmove::pmove(ctx, state, cmd, dt, gravity)
+    });
 }
 
-/// SV_TryUnstick: shove the entity in 8 directions; first successful shove wins.
-pub(super) fn try_unstick<P: Phys>(p: &mut P, id: usize, oldvel: Vec3) -> u8 {
-    let oldorg = p.origin(id);
-    const DIRS: [(f32, f32); 8] = [
-        (2.0, 0.0),
-        (0.0, 2.0),
-        (-2.0, 0.0),
-        (0.0, -2.0),
-        (2.0, 2.0),
-        (-2.0, 2.0),
-        (2.0, -2.0),
-        (-2.0, -2.0),
-    ];
-    for (dx, dy) in DIRS {
-        push_entity(p, id, Vec3::new(dx, dy, 0.0));
-        let mut vel = p.vec(id, "velocity");
-        vel.x = oldvel.x;
-        vel.y = oldvel.y;
-        vel.z = 0.0;
-        p.set_vec(id, "velocity", vel);
-        let mut none = None;
-        let clip = fly_move(p, id, 0.1, &mut none);
-        let o = p.origin(id);
-        if (oldorg.x - o.x).abs() > 4.0 || (oldorg.y - o.y).abs() > 4.0 {
-            return clip;
+pub(super) fn fly_move<P: Phys>(p: &mut P, id: usize, dt: f32, step: &mut Option<Trace>) -> u8 {
+    run_move(p, id, |ctx, state| pmove::fly_move(ctx, state, dt, step))
+}
+
+pub(super) fn walk_move<P: Phys>(p: &mut P, id: usize, dt: f32) {
+    let yaw = p.vec(id, "v_angle").y;
+    let water = p.num(id, "waterlevel") != 0.0;
+    let jumping = p.num(id, "flags") as i32 & FL_WATERJUMP != 0;
+    run_move(p, id, |ctx, state| {
+        if jumping {
+            state.ground = None;
+            pmove::fly_move(ctx, state, dt, &mut None);
+        } else {
+            pmove::walk_move(ctx, state, dt, yaw, water);
         }
-        p.set_vec(id, "origin", oldorg);
-    }
-    p.set_vec(id, "velocity", Vec3::ZERO);
-    7
+    });
 }
 
 /// SV_CheckStuck: fish a stuck entity out of solid along its old origin.
@@ -738,6 +575,8 @@ pub(super) fn push_move<P: Phys>(p: &mut P, pusher: usize, movetime: f32) {
             }
         }
     }
+    // Publish new world bounds for PVS only after the move survives rollback.
+    link(p, pusher, false);
 }
 
 // ---------------------------------------------------------------------------
@@ -1042,6 +881,9 @@ mod tests {
         let pz = mini.origin(plat).z;
         let rz = mini.origin(rider).z;
         assert!((pz - 5.0).abs() < TOL, "platform +5, got {pz}");
+        // PVS membership uses the linked bounds, including one unit of padding.
+        assert_eq!(mini.vec(plat, "absmin").z, 4.0);
+        assert_eq!(mini.vec(plat, "absmax").z, 14.0);
         assert!((rz - 37.0).abs() < TOL, "rider carried +5, got {rz}");
     }
 

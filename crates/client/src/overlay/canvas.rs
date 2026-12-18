@@ -23,11 +23,10 @@ const SHADER_URI: &str = "file://shaders/hud.wgsl";
 /// hud.wgsl `#@vertex` stride: position float3 + uv float2.
 const VERTEX_SIZE: usize = 20;
 
-/// One live HUD quad: entity, material and GPU mesh. Drop with
-/// [`Canvas::clear`]; all handles are invalid until [`Canvas::new`] succeeds.
+/// One live HUD quad: entity, material and GPU mesh. Dropped wholesale on a
+/// scene flush; all handles are invalid until [`Canvas::new`] succeeds.
 pub(super) struct Canvas {
     entity: u64,
-    material: u32,
     _groups: Box<[MeshGroup; 1]>,
     /// Last uploaded page; skips duplicate texture uploads.
     last_page: Vec<u8>,
@@ -111,7 +110,6 @@ impl Canvas {
 
         Ok(Canvas {
             entity,
-            material,
             _groups: groups,
             last_page: page.to_vec(),
         })
@@ -142,16 +140,5 @@ impl Canvas {
             self.last_page.extend_from_slice(page);
         }
         Ok(())
-    }
-
-    /// Destroy the overlay entity and release the material. Idempotent
-    /// (consumes `self`; the engine frees the GPU mesh with the handle drop).
-    pub(super) fn clear(self, api: &EngineApi) {
-        if self.entity != 0 && api.client_world.is_alive(self.entity) {
-            api.client_world.destroy(self.entity);
-        }
-        if self.material != 0 {
-            api.materials.release(self.material);
-        }
     }
 }

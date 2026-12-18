@@ -24,6 +24,9 @@ pub(crate) struct Runtime {
     api: Option<&'static deerpunk_engine_sdk::EngineApi>,
     host: Host,
     mirrors: Vec<Option<mirror::Mirror>>,
+    // Reuse the BSP traversal buffers across entities and simulation ticks.
+    leaf_stack: Vec<usize>,
+    touched_zones: Vec<u32>,
     /// Spawn parms (`parm1..parm16`) handed to the player on connect; written
     /// by `SetNewParms` on a fresh game and `SetChangeParms` on level change
     /// or death restart (vanilla `spawn_parms`).
@@ -39,6 +42,9 @@ pub(crate) struct Runtime {
     /// Whether the local player has been spawned this level
     /// (`ClientConnect` + `PutClientInServer` have run).
     player_spawned: bool,
+    /// Player PVS zone last pushed to the engine; outer `None` means nothing
+    /// pushed yet (fresh map, connect or disconnect invalidated it).
+    player_zone: Option<Option<u32>>,
 }
 
 impl Runtime {
@@ -60,12 +66,15 @@ impl Runtime {
             api,
             host,
             mirrors: Vec::new(),
+            leaf_stack: Vec::new(),
+            touched_zones: Vec::new(),
             parms: [0.0; 16],
             transition: String::new(),
             map_name: String::new(),
             map_entities: Vec::new(),
             dead_since: -1.0,
             player_spawned: false,
+            player_zone: None,
         })
     }
 

@@ -8,7 +8,7 @@
 use glam::Vec3;
 use quake_common::bsp::Map;
 pub(crate) use quake_common::physics::Trace;
-use quake_common::physics::{box_trace, free_trace, hull_trace, move_world, HULL_CLIP};
+use quake_common::physics::{box_trace, free_trace, move_world, sweep_model};
 
 pub(super) const SOLID_NOT: i32 = 0;
 pub(super) const SOLID_TRIGGER: i32 = 1;
@@ -42,41 +42,19 @@ fn clip_to_entity(
     end: Vec3,
 ) -> (Trace, bool) {
     let solid = world.solid(id);
-    let sz = maxs - mins;
-    let mut h = if sz.x < 3.0 {
-        0
-    } else if sz.x <= 32.0 {
-        1
-    } else {
-        2
-    };
-
     if solid == SOLID_BSP {
-        let m = match world.brush_model(id) {
-            Some(i) => i,
-            None => return (free_trace(end), false),
-        };
-        let Some(model) = world.map().models.get(m) else {
+        let Some(model) = world.brush_model(id) else {
             return (free_trace(end), false);
         };
-        let mut root = model.headnodes[h];
-        if root < 0 {
-            h = 0;
-            root = model.headnodes[0];
-        }
-        if root < 0 {
-            return (free_trace(end), false);
-        }
-        let offset = Vec3::from(HULL_CLIP[h][0]) - mins + world.origin(id);
-        let tr = hull_trace(
-            &world.map().planes,
-            &world.map().clipnodes,
-            root,
-            offset,
-            start,
-            end,
-            root,
+        let tr = sweep_model(
+            world.map(),
+            model,
+            world.origin(id),
             id,
+            start,
+            mins,
+            maxs,
+            end,
         );
         let hit = tr.fraction < 1.0 || tr.startsolid;
         return (tr, hit);

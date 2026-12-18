@@ -77,7 +77,6 @@ struct MapRender {
     mesh_world: MeshHandle,
     /// Shared mesh holding every brush submodel's faces (map space).
     mesh_bmodel: MeshHandle,
-    mat_lit: MaterialHandle,
     /// Caller-owned worldspawn group array the component points at.
     groups: Vec<MeshGroup>,
     /// Group `g`'s vis leaf (`None` = always visible).
@@ -92,9 +91,6 @@ struct MapRender {
     brush_slot: Vec<Option<usize>>,
     /// Per-frame scratch for brush actor flag matches, reused (no alloc).
     want: Vec<Option<(bool, bool)>>,
-    /// Replica world entities we attached a brush `MultiMesh3D` to, so
-    /// unloading can clear the group pointers before the buffers drop.
-    attached: Vec<u64>,
     /// `_FaceData` pixel rows, kept so per-brush flag patches can re-upload
     /// only when they change.
     facedata: Vec<u8>,
@@ -116,7 +112,6 @@ impl MapRender {
             entity_world: 0,
             mesh_world: MeshHandle::INVALID,
             mesh_bmodel: MeshHandle::INVALID,
-            mat_lit: MaterialHandle(0),
             groups: Vec::new(),
             group_leafs: Vec::new(),
             mask: Vec::new(),
@@ -124,7 +119,6 @@ impl MapRender {
             brushes: Vec::new(),
             brush_slot: Vec::new(),
             want: Vec::new(),
-            attached: Vec::new(),
             facedata: Vec::new(),
             facedata_rows: 0,
             styles: Vec::new(),
@@ -358,7 +352,6 @@ fn surface_bounds(s: &Surface) -> ([f32; 3], [f32; 3]) {
 }
 
 pub fn load_map(api: &EngineApi, map: &Map) -> Result<(), String> {
-    unload_map(api);
     api.cvar.register("q_alttextures", "0", 0);
 
     // Textures first — material creation materializes their URIs.
@@ -611,7 +604,6 @@ pub fn load_map(api: &EngineApi, map: &Map) -> Result<(), String> {
     let mut render = MapRender {
         mesh_world: world_handle,
         mesh_bmodel: bmodel_handle,
-        mat_lit,
         groups,
         group_leafs,
         mask: vec![u64::MAX; words],
@@ -683,30 +675,9 @@ fn multimesh(mesh: MeshHandle, groups: &[MeshGroup], mask: &[u64]) -> MultiMesh3
     }
 }
 
-pub fn unload_map(api: &EngineApi) {
-    STATE.with(|s| {
-        let mut st = s.borrow_mut();
-        let w = &api.client_world;
-        if st.entity_world != 0 && w.is_alive(st.entity_world) {
-            w.destroy(st.entity_world);
-        }
-        // Drop borrowed group pointers before releasing the map's buffers.
-        for &e in &st.attached {
-            if w.is_alive(e)
-                && w.get::<MultiMesh3D>(e, MultiMesh3D::index())
-                    .is_some_and(|m| m.mesh == st.mesh_bmodel)
-            {
-                w.remove(e, MultiMesh3D::index());
-            }
-        }
-        if st.mesh_bmodel != MeshHandle::INVALID {
-            api.mesh.unpin(st.mesh_bmodel);
-        }
-        if st.mat_lit.0 != 0 {
-            api.materials.release(st.mat_lit.0);
-        }
-        *st = MapRender::new();
-    });
+/// The engine has destroyed every entity borrowing the map's mesh groups.
+pub fn scene_flushed() {
+    STATE.replace(MapRender::new());
 }
 
 /// Per-frame: style LUT + map time, texture animation frame indices, and PVS.
@@ -799,9 +770,14 @@ pub fn update_frame(api: &EngineApi, map: &Map, eye: [f32; 3], seconds: f32) {
 /// model loss is the parent's job, so nothing is hidden or destroyed here.
 /// A nonzero `frame` toggles the brush's animated textures to their
 /// alternate chain; `effects` EF_BRIGHTLIGHT/EF_DIMLIGHT forces fullbright
-/// rendering. Only changed state triggers writes: the component set on first
-/// sight plus one `_FaceData` re-upload when a flag flips.
-pub fn sync_brushes(api: &EngineApi, state: &PlayerState, entities: &[Actor]) {
+/// rendering. A predicted support pose overrides the delayed render position
+/// while the local player stands on that brush.
+pub fn sync_brushes(
+    api: &EngineApi,
+    state: &PlayerState,
+    entities: &[Actor],
+    support: Option<(u32, [f32; 3])>,
+) {
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         let st = &mut *st;
@@ -813,7 +789,6 @@ pub fn sync_brushes(api: &EngineApi, state: &PlayerState, entities: &[Actor]) {
         if st.brushes.is_empty() {
             return;
         }
-        st.attached.clear();
         st.want.clear();
         st.want.resize(st.brushes.len(), None);
         let w = &api.client_world;
@@ -828,10 +803,20 @@ pub fn sync_brushes(api: &EngineApi, state: &PlayerState, entities: &[Actor]) {
             let Some(&Some(slot)) = st.brush_slot.get(n) else {
                 continue;
             };
+            // Draw the rider's floor at the same replay time as the camera.
+            // The engine keeps its snapshot history separate from this pose.
+            if let Some((_, position)) = support.filter(|&(model, _)| model as usize == n) {
+                let component = TransformComponent::index();
+                if let Some(mut pose) = w.get::<TransformComponent>(a.world, component) {
+                    if pose.position.to_array() != position {
+                        pose.position = position.into();
+                        w.set(a.world, component, pose);
+                    }
+                }
+            }
             let alt = a.model.frame != 0;
             let fb = (a.model.effects & (EF_BRIGHTLIGHT | EF_DIMLIGHT)) != 0;
             st.want[slot] = Some((alt, fb));
-            st.attached.push(a.world);
             if !w.has(a.world, MultiMesh3D::index()) {
                 let b = &st.brushes[slot];
                 w.set(

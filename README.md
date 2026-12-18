@@ -29,8 +29,11 @@ fields declared by the loaded game, including vectors, strings, entity slots
 and function names. These are read-only views.
 
 Visible entities use Deerpunk's `NetworkEntity` replication and interpolated
-transforms. Input travels as `UserCmd`; player prediction, HUD updates, sounds
-and effects use game-specific user messages. No full world snapshot is sent
+transforms. Each input step enters deerpunk's timed `UserCmd` queue. The server
+runs QuakeC once per command; the client replays the engine's unacknowledged
+commands from the matching Quake player state (eye, velocity and ground flag).
+`cl_cmdrate` limits packet frequency, not local movement. HUD updates, sounds
+and effects still use game-specific messages. No full world snapshot is sent
 by the game libraries.
 
 Early, but end-to-end: the launcher, engine and game libraries boot a real id1
@@ -137,7 +140,7 @@ meaning.
 
 ## Tests
 
-`cargo test` runs 116 unit tests in this workspace — launcher argument parsing,
+`cargo test` runs the workspace tests — launcher argument parsing,
 the PAK/BSP/PCX/WAV/MDL/SPR parsers, prediction, and the QuakeC host and
 builtins. None of them need game data.
 

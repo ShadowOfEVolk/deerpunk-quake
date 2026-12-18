@@ -1,23 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//!
-//!
-//! The movement model mirrors the server's player step (input steering,
-//! ground friction / acceleration, air control, gravity, jump, bump-slide and
-//! stair step) against the *world hulls only*. Water, entity movers, monsters
-//! and QuakeC side effects are not simulated locally; the ack-based resync
-//! bounds the error to the frames in flight.
-//!
-//! This module also hosts the shared server/client swept-box collision: the
-//! world-hull sweep the server exposes as `SV_Move`'s world branch. The
-//! server's entity layer (`TraceWorld`, the `SOLID_*` types) lives in
-//! `qc::motion::bsp`, which drains these primitives through [`move_world`],
-//! [`hull_trace`] and [`box_trace`].
+//! BSP hull sweeps shared by server and prediction, and the replay collision
+//! context built from the authoritative brushes accompanying each ACK.
 
 use glam::Vec3;
 
 use crate::bsp::{ClipNode, Map, Plane, CONTENTS_SOLID};
-use crate::game::Cmd;
+use crate::game::{BrushState, Cmd, MAX_BRUSHES};
+use crate::pmove::{pmove, MoveContext, PlayerMove};
 
 // ---------------------------------------------------------------------------
 // shared BSP swept-box collision (world)
@@ -333,7 +323,23 @@ fn box_hull_check(bmin: Vec3, bmax: Vec3, start: Vec3, end: Vec3, st: &mut State
 /// (model 0), picking the hull from the mover size with the hull-0 fallback,
 /// exactly like the server's `sv_move`. No entity clipping.
 pub fn move_world(map: &Map, start: Vec3, mins: Vec3, maxs: Vec3, end: Vec3) -> Trace {
-    let Some(empty_map) = map.models.first() else {
+    sweep_model(map, 0, Vec3::ZERO, 0, start, mins, maxs, end)
+}
+
+/// Sweep a box against a translated BSP model. The hit identity is local
+/// to the caller: edict on the server, brush model number during replay.
+#[allow(clippy::too_many_arguments)]
+pub fn sweep_model(
+    map: &Map,
+    model: usize,
+    origin: Vec3,
+    entity: usize,
+    start: Vec3,
+    mins: Vec3,
+    maxs: Vec3,
+    end: Vec3,
+) -> Trace {
+    let Some(model) = map.models.get(model) else {
         return free_trace(end);
     };
     let sz = maxs - mins;
@@ -344,15 +350,15 @@ pub fn move_world(map: &Map, start: Vec3, mins: Vec3, maxs: Vec3, end: Vec3) -> 
     } else {
         2
     };
-    let mut root = empty_map.headnodes[h];
+    let mut root = model.headnodes[h];
     if root < 0 {
         h = 0;
-        root = empty_map.headnodes[0];
+        root = model.headnodes[0];
     }
     if root < 0 {
         return free_trace(end);
     }
-    let offset = Vec3::from(HULL_CLIP[h][0]) - mins; // world origin 0
+    let offset = Vec3::from(HULL_CLIP[h][0]) - mins + origin;
     clip_to_hull(
         &map.planes,
         &map.clipnodes,
@@ -361,7 +367,7 @@ pub fn move_world(map: &Map, start: Vec3, mins: Vec3, maxs: Vec3, end: Vec3) -> 
         start,
         end,
         root,
-        0,
+        entity,
     )
 }
 
@@ -426,30 +432,6 @@ pub fn box_trace(
 // bounded local player prediction
 // ---------------------------------------------------------------------------
 
-/// Scales the normalized -1..1 cmd axes to Quake's wish speed (`sv_maxspeed`).
-const MOVE_SCALE: f32 = 320.0;
-/// `sv_maxspeed`; forward/right wishes are capped to it before use.
-const MAX_SPEED: f32 = 320.0;
-/// `SV_GRAVITY`.
-const FALL_SPEED: f32 = 800.0;
-/// `SV_FRICTION` (ground).
-const FRICTION: f32 = 4.0;
-/// `SV_STOPSPEED`: friction control floor.
-const STOP_SPEED: f32 = 100.0;
-/// `SV_ACCELERATE`.
-const ACCELERATE: f32 = 10.0;
-/// `SV_AirAccelerate` wish-speed cap.
-const AIR_CAP: f32 = 30.0;
-/// `SV_MAXVELOCITY` per-axis clamp.
-const MAX_VELOCITY: f32 = 2000.0;
-/// Vertical speed of a jump, units/s (id1 `client.qc` value).
-const JUMP_VELOCITY: f32 = 270.0;
-/// `STEPSIZE`: how high a stair the player can climb.
-const STEP_SIZE: f32 = 18.0;
-/// `STOP_EPSILON` in `clip_velocity`.
-const STOP_EPSILON: f32 = 0.1;
-/// `MAX_CLIP_PLANES` in `SV_FlyMove`.
-const MAX_CLIP_PLANES: usize = 5;
 /// Player hull (Quake `hull 1`), from [`HULL_CLIP`].
 const HULL_MINS: Vec3 = Vec3::new(-16.0, -16.0, -24.0);
 const HULL_MAXS: Vec3 = Vec3::new(16.0, 16.0, 32.0);
@@ -458,243 +440,104 @@ const HULL_MAXS: Vec3 = Vec3::new(16.0, 16.0, 32.0);
 /// but the Cmd contract carries no duck state.
 /// Shared with `crate::predict`.
 pub(crate) const VIEW_OFS: f32 = 22.0;
-/// `qc::motion`'s `player_physics` + `player_input` + `walk_move`.
-/// Shared with `crate::predict::Prediction`.
-pub(crate) fn step_player(
-    map: &Map,
-    origin: &mut Vec3,
-    velocity: &mut Vec3,
-    grounded: &mut bool,
-    cmd: &Cmd,
-    dt: f32,
-) {
-    // SV_CheckVelocity: NaN -> 0 and per-axis clamp.
-    let mut v = *velocity;
-    if !v.is_finite() {
-        v = Vec3::ZERO;
-    }
-    v = v.clamp(-Vec3::splat(MAX_VELOCITY), Vec3::splat(MAX_VELOCITY));
 
-    // SV_AddGravity (entity gravity 1.0; no water modelled).
-    v.z -= FALL_SPEED * dt;
-
-    // Jump (the QC clears FL_ONGROUND before this code in the server, so the
-    // jump tick uses air control; mirrored by clearing here).
-    if cmd.jump && *grounded {
-        v.z = JUMP_VELOCITY;
-        *grounded = false;
-    }
-
-    // SV_AirMove steering: wish velocity from the yaw/axes.
-    let yaw = cmd.angles[1].to_radians();
-    let (sy, cy) = yaw.sin_cos();
-    let forward = Vec3::new(cy, sy, 0.0);
-    let right = Vec3::new(sy, -cy, 0.0);
-    let mut wishvel = forward * (cmd.forward * MOVE_SCALE) + right * (cmd.right * MOVE_SCALE);
-    let mut wishspeed = wishvel.length();
-    if wishspeed > MAX_SPEED {
-        wishvel *= MAX_SPEED / wishspeed;
-        wishspeed = MAX_SPEED;
-    }
-
-    if *grounded {
-        // SV_UserFriction (`shortcut: the 16-unit edge-dropoff probe is
-        // skipped, so running off a ledge keeps slightly more speed`).
-        let horiz = Vec3::new(v.x, v.y, 0.0);
-        let speed = horiz.length();
-        if speed > 0.0 {
-            let control = speed.max(STOP_SPEED);
-            let newspeed = (speed - dt * control * FRICTION).max(0.0);
-            let k = newspeed / speed;
-            v.x *= k;
-            v.y *= k;
-        }
-        // SV_Accelerate.
-        let dir = if wishspeed > 0.0 {
-            wishvel.normalize_or_zero()
-        } else {
-            Vec3::ZERO
-        };
-        let addspeed = wishspeed - v.dot(dir);
-        if addspeed > 0.0 {
-            let accel = (ACCELERATE * dt * wishspeed).min(addspeed);
-            v += dir * accel;
-        }
-    } else {
-        // SV_AirAccelerate: only a fraction of the wish speed applies.
-        let wishspd = wishspeed.min(AIR_CAP);
-        let dir = if wishspeed > 0.0 {
-            wishvel.normalize_or_zero()
-        } else {
-            Vec3::ZERO
-        };
-        let addspeed = wishspd - v.dot(dir);
-        if addspeed > 0.0 {
-            let accel = (ACCELERATE * wishspd * dt).min(addspeed);
-            v += dir * accel;
-        }
-    }
-    *velocity = v;
-
-    walk_move(map, origin, velocity, grounded, dt);
+pub(crate) struct ReplayWorld<'a> {
+    pub map: &'a Map,
+    pub brushes: [BrushState; MAX_BRUSHES],
 }
 
-/// SV_WalkMove: bump-slide, then try stepping up an 18-unit stair.
-fn walk_move(map: &Map, origin: &mut Vec3, velocity: &mut Vec3, grounded: &mut bool, dt: f32) {
-    let oldonground = *grounded;
-    *grounded = false;
-    let oldorg = *origin;
-    let oldvel = *velocity;
-
-    let mut steptrace = None;
-    let clip = fly_move(map, origin, velocity, grounded, dt, &mut steptrace);
-    if clip & 2 == 0 {
-        return; // moved fine, no wall/step hit
-    }
-    if !oldonground {
-        return; // don't stair up while airborne (server: ... && waterlevel == 0)
+impl MoveContext for ReplayWorld<'_> {
+    fn trace(&self, start: Vec3, end: Vec3) -> Trace {
+        self.sweep(start, end, HULL_MINS, HULL_MAXS, 0)
     }
 
-    let nosteporg = *origin;
-    let nostepvel = *velocity;
+    fn edge_trace(&self, start: Vec3, end: Vec3) -> Trace {
+        self.sweep(start, end, Vec3::ZERO, Vec3::ZERO, 0)
+    }
 
-    // Try moving up and forward to go up a step.
-    *origin = oldorg;
-    let up = *origin + Vec3::new(0.0, 0.0, STEP_SIZE);
-    *origin = move_world(map, *origin, HULL_MINS, HULL_MAXS, up).end;
-    *velocity = Vec3::new(oldvel.x, oldvel.y, 0.0);
-    let _ = fly_move(map, origin, velocity, grounded, dt, &mut steptrace);
-    // (server applies SV_WallFriction here; approximated away)
+    fn can_stand(&self, _: usize) -> bool {
+        // Only solid BSP models are included in the ACK.
+        true
+    }
 
-    // Move down onto the step; landing sets grounded, otherwise revert.
-    let down = *origin - Vec3::new(0.0, 0.0, STEP_SIZE - oldvel.z * dt);
-    let down_trace = move_world(map, *origin, HULL_MINS, HULL_MAXS, down);
-    if down_trace.normal.z > 0.7 {
-        *origin = down_trace.end;
-        *grounded = true;
-    } else {
-        *origin = nosteporg;
-        *velocity = nostepvel;
+    fn contact(&mut self, _: &Trace, _: bool) {
+        // QuakeC triggers and impact events are authoritative only.
     }
 }
 
-/// SV_FlyMove against the world only. Returns blocked bits
-/// (1 = floor, 2 = wall/step; 3/7 = dead stop).
-fn fly_move(
-    map: &Map,
-    origin: &mut Vec3,
-    velocity: &mut Vec3,
-    grounded: &mut bool,
-    dt: f32,
-    steptrace: &mut Option<Trace>,
-) -> u8 {
-    let primal = *velocity;
-    let mut original = primal;
-    let mut vel = primal;
-    let mut numplanes = 0usize;
-    let mut planes = [Vec3::ZERO; MAX_CLIP_PLANES];
-    let mut blocked: u8 = 0;
-    let mut time_left = dt;
-
-    for _ in 0..4 {
-        if vel == Vec3::ZERO {
-            break;
-        }
-        let end = *origin + time_left * vel;
-        let trace = move_world(map, *origin, HULL_MINS, HULL_MAXS, end);
-
-        if trace.allsolid {
-            // Trapped in solid.
-            *velocity = Vec3::ZERO;
-            return 3;
-        }
-        if trace.fraction > 0.0 {
-            *origin = trace.end;
-            original = vel;
-            numplanes = 0;
-        }
-        if trace.fraction == 1.0 {
-            break; // moved the entire distance
-        }
-        if trace.normal.z > 0.7 {
-            blocked |= 1; // floor
-            *grounded = true;
-        }
-        if trace.normal.z == 0.0 {
-            blocked |= 2; // step/wall
-            *steptrace = Some(trace);
-        }
-
-        time_left -= time_left * trace.fraction;
-
-        if numplanes >= MAX_CLIP_PLANES {
-            *velocity = Vec3::ZERO;
-            return 3;
-        }
-        planes[numplanes] = trace.normal;
-        numplanes += 1;
-
-        // Slide: modify the original velocity so it parallels all planes.
-        let mut i = 0usize;
-        loop {
-            let (nv, _) = clip_velocity(original, planes[i], 1.0);
-            let mut j = 0usize;
-            while j < numplanes {
-                if j != i && nv.dot(planes[j]) < 0.0 {
-                    break;
-                }
-                j += 1;
-            }
-            if j == numplanes {
-                vel = nv;
+impl ReplayWorld<'_> {
+    fn sweep(&self, start: Vec3, end: Vec3, mins: Vec3, maxs: Vec3, skip: u32) -> Trace {
+        let mut best = move_world(self.map, start, mins, maxs, end);
+        for b in &self.brushes {
+            if b.model == 0 || best.allsolid {
                 break;
             }
-            i += 1;
-            if i >= numplanes {
-                // Go along the crease of two planes.
-                if numplanes != 2 {
-                    *velocity = Vec3::ZERO;
-                    return 7;
-                }
-                let dir = planes[0].cross(planes[1]);
-                vel = dir * dir.dot(original);
-                break;
+            if b.model == skip {
+                continue;
+            }
+            let id = b.model as usize;
+            let tr = sweep_model(self.map, id, b.origin.into(), id, start, mins, maxs, end);
+            if tr.startsolid || tr.fraction < best.fraction {
+                let solid = best.startsolid;
+                best = tr;
+                best.startsolid |= solid;
             }
         }
-        *velocity = vel;
-
-        // Against the original direction: stop dead.
-        if vel.dot(primal) <= 0.0 {
-            *velocity = Vec3::ZERO;
-            return blocked;
-        }
+        best
     }
 
-    *velocity = vel;
-    blocked
+    pub fn step(&mut self, player: &mut PlayerMove, cmd: &Cmd, dt: f32) {
+        pmove(self, player, cmd, dt, 800.0);
+        // Like SV_Physics: player first, then pushers in edict order.
+        for i in 0..MAX_BRUSHES {
+            let b = self.brushes[i];
+            if b.model == 0 {
+                break;
+            }
+            let time = dt.min(b.move_time);
+            let delta = Vec3::from(b.velocity) * time;
+            if delta == Vec3::ZERO {
+                continue;
+            }
+            let next = Vec3::from(b.origin) + delta;
+            self.brushes[i].origin = next.to_array();
+            let id = b.model as usize;
+            let pos = player.origin;
+            if player.ground == Some(id)
+                || sweep_model(self.map, id, next, id, pos, HULL_MINS, HULL_MAXS, pos).startsolid
+            {
+                // Temporarily exclude the pusher itself during the carry.
+                let end = self
+                    .sweep(pos, pos + delta, HULL_MINS, HULL_MAXS, b.model)
+                    .end;
+                if self.trace(end, end).startsolid {
+                    self.brushes[i] = b;
+                    continue;
+                }
+                player.origin = end;
+            }
+            self.brushes[i].move_time -= time;
+        }
+    }
 }
 
-/// SV_ClipVelocity; `blocked` bits: 1 = floor (normal.z > 0), 2 = step/wall
-/// (normal.z == 0).
-fn clip_velocity(in_v: Vec3, normal: Vec3, overbounce: f32) -> (Vec3, u8) {
-    let mut blocked: u8 = 0;
-    if normal.z > 0.0 {
-        blocked |= 1;
+/// SV_WallFriction's velocity shave, shared verbatim by the server and the
+/// prediction so the two cannot drift. `view_yaw_deg` is the player's
+/// `v_angle.y`. Returns `None` when the wall faces away (`d >= 0` in id
+/// Software's sv_user.c), meaning no shave.
+pub fn wall_friction_velocity(velocity: Vec3, normal: Vec3, view_yaw_deg: f32) -> Option<Vec3> {
+    let yaw = view_yaw_deg * core::f32::consts::PI / 180.0;
+    let forward = Vec3::new(yaw.cos(), yaw.sin(), 0.0);
+    let mut d = normal.dot(forward);
+    d += 0.5;
+    if d >= 0.0 {
+        return None;
     }
-    if normal.z == 0.0 {
-        blocked |= 2;
-    }
-    let backoff = in_v.dot(normal) * overbounce;
-    let mut out = Vec3::ZERO;
-    for i in 0..3 {
-        let change = normal[i] * backoff;
-        let mut o = in_v[i] - change;
-        if o > -STOP_EPSILON && o < STOP_EPSILON {
-            o = 0.0;
-        }
-        out[i] = o;
-    }
-    (out, blocked)
+    let side = velocity - normal * velocity.dot(normal);
+    let mut vel = velocity;
+    vel.x = side.x * (1.0 + d);
+    vel.y = side.y * (1.0 + d);
+    Some(vel)
 }
 
 #[cfg(test)]
@@ -703,6 +546,29 @@ mod tests {
     use crate::bsp::{Model, Node, Plane, CONTENTS_EMPTY, CONTENTS_SOLID};
     use crate::game::PlayerState;
     use crate::predict::{Prediction, MAX_PENDING};
+
+    fn step_player(
+        map: &Map,
+        origin: &mut Vec3,
+        velocity: &mut Vec3,
+        grounded: &mut bool,
+        cmd: &Cmd,
+        dt: f32,
+    ) {
+        let mut player = PlayerMove {
+            origin: *origin,
+            velocity: *velocity,
+            ground: grounded.then_some(0),
+        };
+        ReplayWorld {
+            map,
+            brushes: Default::default(),
+        }
+        .step(&mut player, cmd, dt);
+        *origin = player.origin;
+        *velocity = player.velocity;
+        *grounded = player.ground.is_some();
+    }
 
     /// One 6-plane box clipnode ladder (same construction as the server's
     /// testmap): points on the `inside` side of all planes read `inside`,
@@ -810,6 +676,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn replay_lands_rides_stops_and_leaves_a_moving_brush() {
+        let mut map = room_map();
+        let root = box6(
+            &mut map.planes,
+            &mut map.clipnodes,
+            [96., 96., 32.],
+            [160., 160., 80.],
+            CONTENTS_SOLID,
+            CONTENTS_EMPTY,
+        );
+        let mut lift = map.models[0].clone();
+        lift.headnodes[1] = root;
+        map.models.push(lift);
+        let mut world = ReplayWorld {
+            map: &map,
+            brushes: Default::default(),
+        };
+        world.brushes[0] = BrushState {
+            model: 1,
+            velocity: [100., 0., 50.],
+            move_time: 0.025,
+            ..Default::default()
+        };
+        let mut player = PlayerMove {
+            origin: Vec3::new(128., 128., 81.),
+            velocity: -Vec3::Z * 100.,
+            ground: None,
+        };
+        for _ in 0..3 {
+            world.step(&mut player, &walk(0., false), 0.016);
+            assert_eq!(player.ground, Some(1));
+        }
+        assert!((player.origin - Vec3::new(130.5, 128., 81.28125)).length() < 0.001);
+        world.brushes[0].move_time = 1.;
+        world.step(&mut player, &walk(0., true), 0.016);
+        assert_eq!(player.ground, None);
+        assert!((player.origin.x - 130.5).abs() < 0.001);
+        assert!(player.origin.z > 85.0);
+
+        // Walking across the edge must also stop carrying without a jump.
+        player.origin = Vec3::new(164., 128., 82.08125);
+        player.velocity = Vec3::X * 320.;
+        player.ground = Some(1);
+        world.step(&mut player, &walk(1., false), 0.016);
+        world.step(&mut player, &walk(1., false), 0.016);
+        assert_eq!(player.ground, None);
+        let x = player.origin.x;
+        world.step(&mut player, &walk(1., false), 0.016);
+        assert!((player.origin.x - x - 5.12).abs() < 0.001);
+    }
+
     /// Standing authoritative state at `feet` with the given `ack`
     /// (eye = feet + 22, grounded, no velocity).
     fn standing(map: &str, feet: [f32; 3], ack: u32) -> PlayerState {
@@ -824,44 +742,219 @@ mod tests {
         }
     }
 
+    use deerpunk_engine_common::network::{UserCmd, AXIS_FORWARD, AXIS_SIDE, BUTTON_JUMP};
+
+    /// Encode a timed cmd the way the engine stores it.
+    fn timed(cmd: &Cmd, dt: f32) -> UserCmd {
+        let mut uc = UserCmd::default();
+        uc.yaw = cmd.angles[1];
+        uc.pitch = cmd.angles[0];
+        uc.axes[AXIS_FORWARD] = cmd.forward;
+        uc.axes[AXIS_SIDE] = cmd.right;
+        if cmd.jump {
+            uc.buttons |= BUTTON_JUMP;
+        }
+        if cmd.paused {
+            uc.buttons |= 1 << 12; // QUAKE_PAUSED bit in game.rs
+        }
+        uc.duration_us = (dt * 1e6).round() as u32;
+        uc
+    }
+
+    /// Fake engine cmd store: sequences `first..` map onto `cmds`.
+    struct History {
+        first: u32,
+        cmds: Vec<Option<UserCmd>>,
+    }
+
+    impl History {
+        fn timed(first: u32, dts: &[f32], cmd: &Cmd) -> Self {
+            History {
+                first,
+                cmds: dts.iter().map(|dt| Some(timed(cmd, *dt))).collect(),
+            }
+        }
+
+        fn lookup(&self, seq: u32) -> Option<UserCmd> {
+            self.cmds
+                .get(seq.wrapping_sub(self.first) as usize)
+                .and_then(|uc| uc.clone())
+        }
+    }
+
+    /// Numeric baseline: step the same cmds from `state` without prediction,
+    /// yielding the full authoritative state the server would report.
+    fn replay(map: &Map, state: &PlayerState, steps: &[(&Cmd, f32)]) -> PlayerState {
+        let mut out = state.clone();
+        let mut origin = Vec3::from(state.eye) - Vec3::Z * VIEW_OFS;
+        let mut velocity = Vec3::from(state.velocity);
+        let mut grounded = state.grounded;
+        for (cmd, dt) in steps {
+            step_player(map, &mut origin, &mut velocity, &mut grounded, cmd, *dt);
+        }
+        out.eye = (origin + Vec3::Z * VIEW_OFS).to_array();
+        out.velocity = velocity.to_array();
+        out.grounded = grounded;
+        out
+    }
+
+    fn run(map: &Map, p: &mut Prediction, state: &PlayerState, h: &History, out: u32) -> [f32; 3] {
+        p.update(map, state, out, |seq| h.lookup(seq))
+    }
+
     #[test]
-    fn responds_before_send_and_reconciles_without_double_movement() {
+    fn replay_matches_baseline_and_does_not_double_move_after_ack() {
         let map = room_map();
         let mut p = Prediction::default();
         let mut state = standing("test", [256., 256., 24.], 0);
         let cmd = walk(1., false);
-        let first = p.update(&map, &state, &cmd, 0, 0.016);
-        assert!(first[0] > state.eye[0]);
-        let sent = p.update(&map, &state, &cmd, 1, 0.01);
-        assert!(sent[0] > first[0]);
-        assert_eq!(sent, p.update(&map, &state, &cmd, 1, 0.0));
-        state.ack = 1;
-        state.eye[0] = 260.;
-        assert_eq!(p.update(&map, &state, &cmd, 1, 0.), state.eye);
+        let h = History::timed(1, &[0.016; 5], &cmd);
+        // Only seq 1 in flight moves exactly that one step.
+        let one = run(&map, &mut p, &state, &h, 2);
+        assert_eq!(one, replay(&map, &state, &[(&cmd, 0.016)]).eye);
+        // A longer unacked window replays the whole stored history.
+        let four = run(&map, &mut p, &state, &h, 5);
+        assert_eq!(four, replay(&map, &state, &[(&cmd, 0.016); 4]).eye);
+        // The ack for seq 2 arrives with its own state; replaying
+        // 3..=4 from the new baseline lands in the same place (no
+        // double movement).
+        let at2 = replay(&map, &state, &[(&cmd, 0.016); 2]);
+        state.ack = 2;
+        state.eye = at2.eye;
+        state.velocity = at2.velocity;
+        state.grounded = at2.grounded;
+        assert_eq!(run(&map, &mut p, &state, &h, 5), four);
     }
 
     #[test]
-    fn prediction_freezes_until_ack_frees_history() {
+    fn delayed_ack_replays_from_the_new_baseline() {
         let map = room_map();
+        let mut p = Prediction::default();
+        let mut state = standing("test", [256., 256., 24.], 0);
         let cmd = walk(1., false);
-        for throttled in [false, true] {
-            let mut p = Prediction::default();
-            let mut state = standing("test", [128., 128., 24.], u32::MAX - 32);
-            let seq = |i| state.ack.wrapping_add(if throttled { 1 } else { i });
-            let mut eye = state.eye;
-            for i in 1..=MAX_PENDING as u32 {
-                eye = p.update(&map, &state, &cmd, seq(i), 0.005);
-            }
-            assert!(eye[0] > state.eye[0]);
-            let last = seq(MAX_PENDING as u32 + 1);
-            assert_eq!(p.update(&map, &state, &cmd, last, 0.1), eye);
-            // The next real send also covers the throttled substeps.
-            let sent = last.wrapping_add(1);
-            assert_eq!(p.update(&map, &state, &cmd, sent, 0.016), eye);
-            state.ack = sent;
-            state.eye = eye;
-            assert!(p.update(&map, &state, &cmd, state.ack.wrapping_add(1), 0.016)[0] > eye[0]);
-        }
+        let h = History::timed(1, &[0.016; 6], &cmd);
+        // Three frames in flight; the server then acks only seq 1 (delayed).
+        run(&map, &mut p, &state, &h, 4);
+        let origin_state = state.clone();
+        let at1 = replay(&map, &state, &[(&cmd, 0.016)]);
+        state.ack = 1;
+        state.eye = at1.eye;
+        state.velocity = at1.velocity;
+        state.grounded = at1.grounded;
+        // Baseline (seq 1) plus the still-unacked seqs 2..=5.
+        let eye = run(&map, &mut p, &state, &h, 6);
+        assert_eq!(eye, replay(&map, &origin_state, &[(&cmd, 0.016); 5]).eye);
+    }
+
+    #[test]
+    fn delayed_moving_ack_after_a_tap_does_not_restart_movement() {
+        let map = room_map();
+        let start = standing("test", [256., 256., 24.], 0);
+        let tap = walk(1., false);
+        let released = walk(0., false);
+        let mut moving = replay(&map, &start, &[(&tap, 0.016)]);
+        moving.ack = 1;
+        assert!(moving.velocity[0] > 0.);
+        let mut prediction = Prediction::default();
+        let lookup = |seq| Some(timed(if seq == 1 { &tap } else { &released }, 0.016));
+        let stopped = prediction.update(&map, &start, 14, lookup);
+        assert!(stopped[0] > moving.eye[0]);
+        assert_eq!(prediction.update(&map, &start, 15, lookup), stopped);
+        // The first ACK still has forward speed. Replay must include every
+        // neutral command since release, including the new frame.
+        assert_eq!(prediction.update(&map, &moving, 16, lookup), stopped);
+        assert_eq!(prediction.update(&map, &moving, 17, lookup), stopped);
+    }
+
+    #[test]
+    fn stale_snapshot_is_ignored() {
+        let map = room_map();
+        let mut p = Prediction::default();
+        let state = standing("test", [256., 256., 24.], 0);
+        let cmd = walk(1., false);
+        let h = History::timed(1, &[0.016; 3], &cmd);
+        let eye = run(&map, &mut p, &state, &h, 4);
+        // An older ack rewinding the baseline must not move the camera back.
+        let mut old = state.clone();
+        old.ack = u32::MAX; // wraps to older than the recorded ack 0
+        assert_eq!(run(&map, &mut p, &old, &h, 4), eye);
+    }
+
+    #[test]
+    fn dead_intermission_and_paused_cmds_predict_nothing() {
+        let map = room_map();
+        let mut p = Prediction::default();
+        let mut state = standing("test", [256., 256., 24.], 0);
+        let cmd = walk(1., false);
+        let h = History::timed(1, &[0.016; 4], &cmd);
+        let mut dead = state.clone();
+        dead.health = 0.0;
+        assert_eq!(run(&map, &mut p, &dead, &h, 5), dead.eye);
+        let mut inter = state.clone();
+        inter.intermission = true;
+        assert_eq!(run(&map, &mut p, &inter, &h, 5), inter.eye);
+        // Paused cmds are stored but stepped nowhere.
+        let mut paused = cmd.clone();
+        paused.paused = true;
+        let hp = History::timed(1, &[0.016; 4], &paused);
+        assert_eq!(run(&map, &mut p, &state, &hp, 5), state.eye);
+    }
+
+    #[test]
+    fn lag_spike_freezes_instead_of_replaying_garbage() {
+        let map = room_map();
+        let mut p = Prediction::default();
+        let state = standing("test", [256., 256., 24.], 0);
+        let cmd = walk(1., false);
+        let h = History::timed(1, &[0.016; MAX_PENDING], &cmd);
+        // A full ring of pending cmds is still replayed...
+        let full = run(&map, &mut p, &state, &h, MAX_PENDING as u32 + 1);
+        assert_eq!(
+            full,
+            replay(&map, &state, &[(&cmd, 0.016); MAX_PENDING]).eye
+        );
+        // ...but beyond the ring with no baseline yet, stay at the
+        // authoritative eye rather than replaying a truncated history.
+        let mut cold = Prediction::default();
+        assert_eq!(
+            run(&map, &mut cold, &state, &h, MAX_PENDING as u32 + 2),
+            state.eye
+        );
+    }
+
+    /// Dry wall slide into the east wall (yaw 0), grounded. Hand-derived from
+    /// the server's sv_user.c sequence: ground friction with control==speed
+    /// scales y by 1 - dt*FRICTION = 0.936 (accelerate adds nothing to y),
+    /// fly_move's clip_velocity strips the x component against the wall
+    /// normal (-1,0,0), then SV_WallFriction multiplies the tangential y by
+    /// (1 + normal·forward + 0.5) = 0.5. The client used to skip that last
+    /// shave, so prediction drifted from the server and jittered on resync.
+    #[test]
+    fn wall_slide_shaves_tangential_velocity_like_the_server() {
+        let map = room_map();
+        let mut origin = Vec3::new(494.0, 128.0, 24.0);
+        let mut velocity = Vec3::new(300.0, 120.0, 0.0);
+        let mut grounded = true;
+        let dt = 0.016;
+
+        step_player(
+            &map,
+            &mut origin,
+            &mut velocity,
+            &mut grounded,
+            &walk(1.0, false),
+            dt,
+        );
+
+        assert!(
+            (velocity.y - 120.0 * 0.936 * 0.5).abs() < 0.01,
+            "tangential y not shaved by SV_WallFriction: {velocity:?}"
+        );
+        assert!(
+            velocity.x.abs() < 0.01,
+            "normal x not clipped: {velocity:?}"
+        );
+        assert!(origin.x <= 496.0 + 0.001, "clipped into wall: {origin:?}");
     }
 
     #[test]
@@ -869,7 +962,9 @@ mod tests {
         let map = room_map();
         let mut p = Prediction::default();
         let state = standing("test", [495., 128., 24.], 0);
-        let eye = p.update(&map, &state, &walk(1., false), 1, 0.05);
+        let cmd = walk(1., false);
+        let h = History::timed(1, &[0.05], &cmd);
+        let eye = run(&map, &mut p, &state, &h, 2);
         assert!(
             eye[0] <= 496. && (eye[2] - state.eye[2]).abs() < 0.1,
             "{eye:?}"
@@ -877,30 +972,14 @@ mod tests {
     }
 
     #[test]
-    fn small_correction_decays_but_teleport_snaps() {
-        let map = room_map();
-        let mut p = Prediction::default();
-        let mut state = standing("test", [128., 128., 24.], 0);
-        let idle = Cmd::default();
-        p.update(&map, &state, &idle, 1, 0.016);
-        state.eye[0] += 5.;
-        state.ack = 1;
-        let corrected = p.update(&map, &state, &idle, 2, 0.016);
-        assert!(corrected[0] > 128. && corrected[0] < 133.);
-        assert!(p.update(&map, &state, &idle, 3, 0.016)[0] > corrected[0]);
-        state.eye[0] = 400.;
-        assert_eq!(p.update(&map, &state, &idle, 4, 0.016)[0], 400.);
-    }
-
-    #[test]
     fn falls_to_floor_without_crossing_it() {
         let map = room_map();
         let mut p = Prediction::default();
         let state = standing("test", [256., 256., 100.], 0);
-        let mut eye = state.eye;
-        for seq in 1..=12 {
-            eye = p.update(&map, &state, &Cmd::default(), seq, 0.05);
-        }
+        let idle = Cmd::default();
+        let h = History::timed(1, &[0.05; 12], &idle);
+        let eye = run(&map, &mut p, &state, &h, 13);
         assert!((eye[2] - 46.).abs() < 0.1, "{eye:?}");
+        assert_eq!(eye, replay(&map, &state, &[(&idle, 0.05); 12]).eye);
     }
 }

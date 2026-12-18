@@ -5,7 +5,7 @@
 use std::cell::{Cell, RefCell};
 
 use deerpunk_engine_sdk::{install_engine, install_gamelib_logger, EngineApi};
-use quake_common::game::{Cmd, Server};
+use quake_common::game::Server;
 
 mod inspection;
 mod qc;
@@ -18,19 +18,56 @@ thread_local! {
     static HOST: RefCell<Option<HostLink>> = const { RefCell::new(None) };
 }
 
-/// Hold the simulation until
-/// a player is connected and actually sending commands.
+/// The local player connection and its current authoritative pawn.
 struct HostLink {
     server: Server,
     connected: bool,
-    started: bool,
-    last_cmd: Option<Cmd>,
+    /// Flecs entity currently bound via `set_player_entity` (slot 0), so the
+    /// engine's post-tick usercmd ack carries a position. Rebound on change.
+    bound: Option<u64>,
+}
+
+/// Publish the player edict's Flecs entity to the engine. Idempotent: only
+/// re-binds when the player entity changed (connect, map change, respawn).
+fn bind_player(api: &'static EngineApi) {
+    let entity = RUNTIME.with_borrow(|r| r.as_ref().and_then(qc::Runtime::player_entity));
+    HOST.with_borrow_mut(|hb| {
+        let Some(host) = hb.as_mut() else {
+            return;
+        };
+        if host.connected && host.bound != entity {
+            api.net.set_player_entity(0, entity.unwrap_or(0));
+            host.bound = entity;
+        }
+    });
 }
 
 fn id1_vfs() -> Result<quake_common::Vfs, String> {
     let path = std::env::var("QUAKE_ID1")
         .map_err(|_| "QUAKE_ID1 not set — no id1 directory to load".to_string())?;
     quake_common::Vfs::open(std::path::Path::new(&path))
+}
+
+/// Server-side PVS: zone = BSP leaf id - 1, solid leaf 0 excluded. Preload
+/// one row per leaf that carries vis data; a player zone selection then is a
+/// lookup, no copying. Missing rows leave the zone unrestricted.
+fn preload_visibility(api: &'static EngineApi, map: &quake_common::bsp::Map) -> Result<(), String> {
+    let zones = map.leafs.len().saturating_sub(1) as u32;
+    api.visibility
+        .configure(zones)
+        .map_err(|e| format!("configure: {e}"))?;
+    for (zone, leaf) in map.leafs.iter().enumerate().skip(1) {
+        let zone = (zone - 1) as u32;
+        if leaf.contents == quake_common::bsp::CONTENTS_SOLID {
+            continue;
+        }
+        if let Some(row) = &leaf.vis_row {
+            api.visibility
+                .set_zone_pvs(zone, row)
+                .map_err(|e| format!("zone {zone}: {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 /// Validate and load `progs.dat` once (into the game VM we keep alive across
@@ -73,6 +110,7 @@ fn begin_map(
         .read("gfx/palette.lmp")
         .map_err(|e| format!("gfx/palette.lmp: {e}"))?;
     let map = quake_common::bsp::Map::parse(&bsp, &palette)?;
+    preload_visibility(api, &map)?;
     log::info!(
         "[quake-sv] map '{name}' OK: {} surfaces, {} textures, spawn ({:.1} {:.1} {:.1}) yaw {:.0}",
         map.surfaces.len(),
@@ -102,8 +140,8 @@ fn begin_map(
     if reset {
         HOST.with_borrow_mut(|hb| {
             if let Some(host) = hb.as_mut() {
-                host.started = false;
-                host.last_cmd = None;
+                host.connected = false;
+                host.bound = None;
                 host.server.reset();
             }
         });
@@ -125,8 +163,7 @@ pub extern "C" fn server_init(data: deerpunk_engine_sdk::ServerInitData) {
                 *h.borrow_mut() = Some(HostLink {
                     server,
                     connected: false,
-                    started: false,
-                    last_cmd: None,
+                    bound: None,
                 })
             });
         }
@@ -176,7 +213,7 @@ pub extern "C" fn server_start_map(world_ptr: *const u8, world_len: usize, _seed
 }
 
 #[no_mangle]
-pub extern "C" fn server_frame(delta_time: f32) {
+pub extern "C" fn server_frame(_delta_time: f32) {
     let Some(api) = SERVER_API.with(|c| c.get()) else {
         return;
     };
@@ -202,56 +239,76 @@ pub extern "C" fn server_frame(delta_time: f32) {
             }
         });
     }
-    let dt = delta_time.max(0.0);
     HOST.with(|h| {
         let mut hb = h.borrow_mut();
         let Some(host) = hb.as_mut() else {
             return;
         };
-        // Non-blocking receive; a broken/errored link is logged and recovered,
-        // never unwound across the C ABI.
-        match host.server.receive() {
-            Ok(Some(cmd)) => {
-                host.last_cmd = Some(cmd);
-                host.started = true;
-            }
-            Ok(None) => {}
-            Err(e) => log::warn!("[quake-sv] UserCmd receive: {e}"),
-        }
         // Hold the initial simulation until a player is connected and actually
         // sending commands; only then start advancing with real game time.
-        if !(host.connected && host.started) {
+        if !host.connected {
             return;
         }
-        let Some(cmd) = host.last_cmd.as_ref() else {
-            return;
-        };
-        let frame = RUNTIME.with_borrow_mut(|slot| {
-            let rt = slot.as_mut()?;
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let frame = rt.tick(cmd, dt)?;
-                if !cmd.paused {
-                    rt.sync_mirrors(api)?;
+        // Drain the timed usercmd queue in order: one `tick` per command, for
+        // exactly its duration. A broken/errored link is logged and the drain
+        // stops — never unwound across the C ABI.
+        let mut consumed = false;
+        loop {
+            let (cmd, dt) = match host.server.receive() {
+                Ok(Some(pair)) => pair,
+                Ok(None) => break,
+                Err(e) => {
+                    log::warn!("[quake-sv] UserCmd receive: {e}");
+                    break;
                 }
-                Ok::<_, anyhow::Error>(frame)
-            })) {
-                Ok(Ok(frame)) => Some(frame),
-                Ok(Err(e)) => {
-                    log::error!("[quake-sv] tick: {e:#}");
-                    None
+            };
+            consumed = true;
+            let frame = RUNTIME.with_borrow_mut(|slot| {
+                let rt = slot.as_mut()?;
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.tick(&cmd, dt))) {
+                    Ok(Ok(frame)) => Some(frame),
+                    Ok(Err(e)) => {
+                        log::error!("[quake-sv] tick: {e:#}");
+                        None
+                    }
+                    Err(_) => {
+                        log::error!("[quake-sv] tick: VM panicked");
+                        None
+                    }
                 }
-                Err(_) => {
-                    log::error!("[quake-sv] tick: VM panicked");
-                    None
+            });
+            match frame {
+                Some(state) => {
+                    if let Err(e) = host.server.send(state) {
+                        log::warn!("[quake-sv] player messages: {e}");
+                    }
                 }
+                None => break,
             }
-        });
-        if let Some(state) = frame {
-            if let Err(e) = host.server.send(state) {
-                log::warn!("[quake-sv] player messages: {e}");
-            }
+        }
+        // Mirrors are change-keyed, so syncing once per drain only costs a
+        // compare when nothing moved, and keeps the player entity's transform
+        // fresh for the ack even while paused or invisible.
+        if consumed {
+            RUNTIME.with_borrow_mut(|slot| {
+                let Some(rt) = slot.as_mut() else { return };
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    rt.sync_mirrors(api)
+                })) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => log::error!("[quake-sv] mirror sync: {e:#}"),
+                    Err(_) => log::error!("[quake-sv] mirror sync panicked"),
+                }
+            });
+            // Player PVS zone after movement; pushes only on eye-leaf change.
+            RUNTIME.with_borrow_mut(|slot| {
+                if let Some(rt) = slot.as_mut() {
+                    rt.sync_player_zone(api);
+                }
+            });
         }
     });
+    bind_player(api);
 }
 
 #[no_mangle]
@@ -267,21 +324,50 @@ pub extern "C" fn server_shutdown() {
 #[no_mangle]
 pub extern "C" fn server_player_connected(slot: u32) {
     log::info!("[quake-sv] player {slot} connected");
+    // The host link is slot 0; other slots have no usercmd channel to rebind.
+    if slot != 0 {
+        return;
+    }
     HOST.with_borrow_mut(|hb| {
         if let Some(host) = hb.as_mut() {
             host.connected = true;
+            // A stale cached id must not swallow the rebind on a fresh join.
+            host.bound = None;
         }
     });
+    if let Some(api) = SERVER_API.with(|c| c.get()) {
+        bind_player(api);
+        // Push the player zone before the engine's first snapshot for the slot.
+        RUNTIME.with_borrow_mut(|slot| {
+            if let Some(rt) = slot.as_mut() {
+                rt.sync_player_zone(api);
+            }
+        });
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn server_player_disconnected(slot: u32) {
     log::info!("[quake-sv] player {slot} disconnected");
+    if slot != 0 {
+        return;
+    }
     HOST.with_borrow_mut(|hb| {
         if let Some(host) = hb.as_mut() {
             host.connected = false;
+            host.bound = None;
         }
     });
+    if let Some(api) = SERVER_API.with(|c| c.get()) {
+        api.net.set_player_entity(0, 0);
+        // The engine drops the slot's PVS on disconnect; forget our cache so
+        // a reconnect re-pushes.
+        RUNTIME.with_borrow_mut(|slot| {
+            if let Some(rt) = slot.as_mut() {
+                rt.invalidate_player_zone();
+            }
+        });
+    }
 }
 
 /// Join-init phases: a viewer needs no per-phase snapshot work.
