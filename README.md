@@ -20,6 +20,19 @@ the classic game.
 
 ## Status
 
+The Deerpunk inspector's `serverentities` collection shows live Quake edicts,
+including invisible triggers. Inspect an entity for its slot, class, transform,
+velocity and health. The server stores each edict's VM fields on the same
+Flecs entity in a server-only component sized from `progs.dat`. Strings use
+map-local handles. Expand `QuakeFields` in the server inspector to see the
+fields declared by the loaded game, including vectors, strings, entity slots
+and function names. These are read-only views.
+
+Visible entities use Deerpunk's `NetworkEntity` replication and interpolated
+transforms. Input travels as `UserCmd`; player prediction, HUD updates, sounds
+and effects use game-specific user messages. No full world snapshot is sent
+by the game libraries.
+
 Early, but end-to-end: the launcher, engine and game libraries boot a real id1
 install and the stock QuakeC runs unmodified. Expect rough edges, missing
 polish, and the occasional crash — this is a work-in-progress, not a release.

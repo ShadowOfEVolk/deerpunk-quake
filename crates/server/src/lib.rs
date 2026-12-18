@@ -1,30 +1,24 @@
 //! Quake server gamelib: validates the id1 content, starts the requested map,
 //! and then runs the authoritative QuakeC simulation on the server frame,
-//! exchanging inputs/state with the local client through the Bridge channel
-//! (`sv_map` cvar for the world, `skill` cvar for difficulty).
-//!
-//! The server's job is to load `progs.dat` + BSP once, keep the game VM alive
-//! across level changes (so spawn parms transfer), tick the simulation with the
-//! real delta time once a player is connected and sending commands, and push
-//! back an authoritative `Frame` over the Bridge. Any VM/QC error is logged and
-//! the session continues; nothing unwinds across the C ABI.
+//! publishing replicated entities and sending player feedback via user messages.
 
 use std::cell::{Cell, RefCell};
 
 use deerpunk_engine_sdk::{install_engine, install_gamelib_logger, EngineApi};
 use quake_common::game::{Cmd, Server};
 
+mod inspection;
 mod qc;
 
 thread_local! {
     static SERVER_API: Cell<Option<&'static EngineApi>> = const { Cell::new(None) };
     /// Loaded game VM; kept alive from map start until the next map or shutdown.
     static RUNTIME: RefCell<Option<qc::Runtime>> = const { RefCell::new(None) };
-    /// Bridge server half + player/session state for the per-frame pump.
+    /// Native user commands and player messages for this session.
     static HOST: RefCell<Option<HostLink>> = const { RefCell::new(None) };
 }
 
-/// Bridge server channel plus the gating state that holds the simulation until
+/// Hold the simulation until
 /// a player is connected and actually sending commands.
 struct HostLink {
     server: Server,
@@ -43,7 +37,7 @@ fn id1_vfs() -> Result<quake_common::Vfs, String> {
 /// levels), parse the BSP, hand the map to the simulation (`StartMap`), and
 /// signal the client. `reset` clears the per-session gate for fresh maps.
 fn begin_map(
-    api: &EngineApi,
+    api: &'static EngineApi,
     vfs: &quake_common::Vfs,
     name: &str,
     skill: f32,
@@ -56,7 +50,8 @@ fn begin_map(
             .map_err(|e| format!("progs.dat: {e}"))?;
         // QC code may panic; catch it here so it never crosses the C ABI boundary.
         let (rt, parms) = std::panic::catch_unwind(|| -> Result<_, String> {
-            let mut rt = qc::Runtime::load(&progs).map_err(|e| format!("progs.dat: {e:#}"))?;
+            let mut rt = qc::Runtime::with_api(&progs, Some(api))
+                .map_err(|e| format!("progs.dat: {e:#}"))?;
             let parms = rt.new_parms().map_err(|e| format!("SetNewParms: {e:#}"))?;
             Ok((rt, parms))
         })
@@ -92,9 +87,13 @@ fn begin_map(
             return Err("runtime not initialized".to_string());
         };
         // `start` takes ownership of the parsed map (Simulation owns the VM copy).
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.start(map, name, skill)))
-            .map_err(|_| format!("StartMap('{name}'): VM panicked").to_string())
-            .and_then(|r| r.map_err(|e| format!("StartMap('{name}'): {e:#}")))
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rt.start(map, name, skill)?;
+            rt.sync_mirrors(api)?;
+            Ok::<_, anyhow::Error>(())
+        }))
+        .map_err(|_| format!("StartMap('{name}'): VM panicked").to_string())
+        .and_then(|r| r.map_err(|e| format!("StartMap('{name}'): {e:#}")))
     })?;
     let _ = api.cvar.set("sv_map", name);
     api.net.set_server_enabled(true);
@@ -105,8 +104,6 @@ fn begin_map(
             if let Some(host) = hb.as_mut() {
                 host.started = false;
                 host.last_cmd = None;
-                // Drop any coalesced old-map frame so stale events never leak
-                // into the new map.
                 host.server.reset();
             }
         });
@@ -118,11 +115,10 @@ fn begin_map(
 pub extern "C" fn server_init(data: deerpunk_engine_sdk::ServerInitData) {
     let api = install_engine(data.ctx, data.resolver);
     let _ = install_gamelib_logger(api);
+    inspection::register(api);
     let _ = api.cvar.register("sv_map", "", 0);
     let _ = api.cvar.register("skill", "0", 0);
     SERVER_API.with(|c| c.set(Some(api)));
-    // Open the Bridge server half: the local client polls `sv_map`, connects
-    // in-process and exchanges commands through the native SDK net transport.
     match Server::open(api) {
         Ok(server) => {
             HOST.with(|h| {
@@ -134,7 +130,7 @@ pub extern "C" fn server_init(data: deerpunk_engine_sdk::ServerInitData) {
                 })
             });
         }
-        Err(e) => log::error!("[quake-sv] bridge server open: {e}"),
+        Err(e) => log::error!("[quake-sv] user message registration: {e}"),
     }
     log::info!("[quake-sv] init OK");
 }
@@ -207,8 +203,6 @@ pub extern "C" fn server_frame(delta_time: f32) {
         });
     }
     let dt = delta_time.max(0.0);
-    // The whole pump lives inside `HOST.with` so the `RefMut` (and the `Cmd`/`Frame`
-    // borrows it hands out) stay scoped to the closure, never crossing cell bounds.
     HOST.with(|h| {
         let mut hb = h.borrow_mut();
         let Some(host) = hb.as_mut() else {
@@ -222,7 +216,7 @@ pub extern "C" fn server_frame(delta_time: f32) {
                 host.started = true;
             }
             Ok(None) => {}
-            Err(e) => log::warn!("[quake-sv] bridge receive: {e}"),
+            Err(e) => log::warn!("[quake-sv] UserCmd receive: {e}"),
         }
         // Hold the initial simulation until a player is connected and actually
         // sending commands; only then start advancing with real game time.
@@ -234,7 +228,13 @@ pub extern "C" fn server_frame(delta_time: f32) {
         };
         let frame = RUNTIME.with_borrow_mut(|slot| {
             let rt = slot.as_mut()?;
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.tick(cmd, dt))) {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let frame = rt.tick(cmd, dt)?;
+                if !cmd.paused {
+                    rt.sync_mirrors(api)?;
+                }
+                Ok::<_, anyhow::Error>(frame)
+            })) {
                 Ok(Ok(frame)) => Some(frame),
                 Ok(Err(e)) => {
                     log::error!("[quake-sv] tick: {e:#}");
@@ -246,23 +246,17 @@ pub extern "C" fn server_frame(delta_time: f32) {
                 }
             }
         });
-        // Only a freshly produced frame is folded into the coalesced stream
-        // (never re-send the previous tick's frame, which would re-accumulate
-        // its one-shot events).
-        if let Some(frame) = frame {
-            if let Err(e) = host.server.send(frame) {
-                log::warn!("[quake-sv] bridge send: {e}");
+        if let Some(state) = frame {
+            if let Err(e) = host.server.send(state) {
+                log::warn!("[quake-sv] player messages: {e}");
             }
         }
-        // Retry any coalesced frame still waiting on a free blob slot; a
-        // no-op when nothing is pending.
-        host.server.flush();
     });
 }
 
 #[no_mangle]
 pub extern "C" fn server_shutdown() {
-    RUNTIME.with(|slot| *slot.borrow_mut() = None);
+    drop(RUNTIME.take());
     HOST.with(|h| *h.borrow_mut() = None);
     if let Some(api) = SERVER_API.with(|c| c.get()) {
         api.net.set_server_enabled(false);

@@ -11,15 +11,22 @@ use qcvm::{Backend, QcString, QcVm, VmOptions};
 use qcvm_defs_quake1::Quake1;
 
 mod builtins;
+mod field_inspect;
+mod fields;
 mod host;
+mod mirror;
 mod motion;
+mod schema;
 mod simulation;
+mod words;
 
 use host::Host;
 
 pub(crate) struct Runtime {
     vm: QcVm,
+    api: Option<&'static deerpunk_engine_sdk::EngineApi>,
     host: Host,
+    mirrors: Vec<Option<mirror::Mirror>>,
     /// Spawn parms (`parm1..parm16`) handed to the player on connect; written
     /// by `SetNewParms` on a fresh game and `SetChangeParms` on level change
     /// or death restart (vanilla `spawn_parms`).
@@ -40,7 +47,15 @@ pub(crate) struct Runtime {
 impl Runtime {
     /// Loads and CRC-checks `progs.dat` (rejects anything not compiled against
     /// `progdefs.q1`, i.e. corrupt or foreign data) and prepares the VM.
+    #[cfg(test)]
     pub(crate) fn load(bytes: &[u8]) -> anyhow::Result<Self> {
+        Self::with_api(bytes, None)
+    }
+
+    pub(crate) fn with_api(
+        bytes: &[u8],
+        api: Option<&'static deerpunk_engine_sdk::EngineApi>,
+    ) -> anyhow::Result<Self> {
         let mut vm = QcVm::load_with_options(
             Cursor::new(bytes),
             &Quake1,
@@ -50,12 +65,14 @@ impl Runtime {
                 ..VmOptions::default()
             },
         )?;
-        let host = Host::new(&vm)?;
+        let host = Host::with_api(&vm, api)?;
         vm.add_host_globals(host.host_global_offsets());
         vm.prepare()?;
         Ok(Self {
             vm,
+            api,
             host,
+            mirrors: Vec::new(),
             parms: [0.0; 16],
             transition: String::new(),
             map_name: String::new(),

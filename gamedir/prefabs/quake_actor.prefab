@@ -1,0 +1,18 @@
+{
+  "components": {
+    "TransformComponent": { "position": [0, 0, 0], "scale": [1, 1, 1] },
+    "QuakeModel": { "slot": 0, "model": "", "frame": 0, "skin": 0, "effects": 0 },
+    "QuakeHealth": { "health": 0 },
+    "NetworkEntity": {
+      "hot": [
+        "TransformComponent.position",
+        "TransformComponent.rotation",
+        "QuakeHealth.health",
+        "QuakeModel.frame",
+        "QuakeModel.skin",
+        "QuakeModel.effects"
+      ],
+      "cold": ["QuakeModel.slot", "QuakeModel.model"]
+    }
+  }
+}

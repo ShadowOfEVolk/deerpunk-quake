@@ -23,8 +23,9 @@ use deerpunk_engine_sdk::engine::resource::mesh_handle::MeshHandle;
 use deerpunk_engine_sdk::{Component, EngineApi};
 use glam::{Quat, Vec3};
 
+use crate::replicas::Actor;
 use quake_common::bsp::{Map, Surface};
-use quake_common::game::Frame;
+use quake_common::game::PlayerState;
 
 /// Brush-entity effect flags (quakedef.h) that force fullbright rendering.
 const EF_BRIGHTLIGHT: u32 = 4;
@@ -62,7 +63,7 @@ fn put_u16(bytes: &mut Vec<u8>, v: u32) {
 /// brush, typically its centre), pure translation while moving, and rotation
 /// about the brush's own position when only angles change — matching classic
 /// `R_RotateForEntity`. Visibility is the group mask bit; an actor missing
-/// from `Frame.entities` hides the brush.
+/// from the entity list hides the brush.
 struct Brush {
     entity: u64,
     /// One group; the pointer identity stays stable across mask-only rewrites.
@@ -105,7 +106,7 @@ struct MapRender {
     facedata: Vec<u8>,
     facedata_rows: u32,
     /// Server lightstyle overrides (style index → pattern string), from
-    /// `Frame.styles`; indices absent from the vec keep stock patterns.
+    /// `PlayerState.styles`; indices absent from the vec keep stock patterns.
     styles: Vec<(usize, String)>,
     /// Animated textures: (texture, main frames, alt frames).
     anim: Vec<(usize, usize, usize)>,
@@ -806,14 +807,14 @@ pub fn update_frame(api: &EngineApi, map: &Map, eye: [f32; 3], seconds: f32) {
     });
 }
 
-/// Per-frame brush submodel sync from the server `Frame`. Each `Actor` with
+/// Per-frame brush submodel sync from the server snapshot. Each `Actor` with
 /// `model="*N"` positions submodel N at `origin`/`angles`; an actor absent
 /// from the entity list hides the brush (removed). A nonzero `frame` toggles
 /// the brush's animated textures to their alternate chain; `effects`
 /// EF_BRIGHTLIGHT/EF_DIMLIGHT forces fullbright rendering. Only changed
 /// state triggers component writes (mask-only for visibility, transform for
 /// movement) plus one `_FaceData` re-upload when a flag flips.
-pub fn sync_brushes(api: &EngineApi, frame: &Frame) {
+pub fn sync_brushes(api: &EngineApi, state: &PlayerState, entities: &[Actor]) {
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         if st.entity_world == 0 {
@@ -822,16 +823,16 @@ pub fn sync_brushes(api: &EngineApi, frame: &Frame) {
         let st = &mut *st;
         // Server lightstyle overrides (dynamic QC styles); absent indices
         // fall back to the client-side stock patterns.
-        if st.styles != frame.styles {
-            st.styles = frame.styles.clone();
+        if st.styles != state.styles {
+            st.styles = state.styles.clone();
         }
         if st.brushes.is_empty() {
             return;
         }
         st.want.clear();
         st.want.resize(st.brushes.len(), None);
-        for a in &frame.entities {
-            let Some(rest) = a.model.strip_prefix('*') else {
+        for a in entities {
+            let Some(rest) = a.model.model_path().strip_prefix('*') else {
                 continue;
             };
             let Ok(n) = rest.parse::<usize>() else {

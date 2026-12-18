@@ -2,7 +2,7 @@
 //! from the atlas in `super::gfx`. No EngineApi here: menu input is a pure fn over bools.
 
 use super::gfx::{glyph, GfxAssets, Rect};
-use quake_common::game::Frame;
+use quake_common::game::PlayerState;
 
 pub(super) const PAGE_W: usize = 320;
 pub(super) const PAGE_H: usize = 200;
@@ -83,14 +83,14 @@ impl Hud {
     /// Fills `page` (PAGE_W*PAGE_H*4 RGBA). Always fully overwrites the page.
     pub(super) fn draw(
         &mut self,
-        frame: &Frame,
+        state: &PlayerState,
         paused: bool,
         dt: f32,
         assets: &GfxAssets,
         page: &mut [u8],
     ) {
         assert_eq!(page.len(), PAGE_W * PAGE_H * 4, "hud page size");
-        if frame.health <= 0.0 {
+        if state.health <= 0.0 {
             self.death_t += dt;
         } else {
             self.death_t = 0.0;
@@ -104,7 +104,7 @@ impl Hud {
         clear(page, [0, 0, 0, 0]);
 
         // game message (top center)
-        for (row, line) in frame.message.lines().enumerate() {
+        for (row, line) in state.message.lines().enumerate() {
             text_center(assets, page, line, 16 + row as i32 * 8, WHITE);
         }
 
@@ -119,13 +119,13 @@ impl Hud {
             255,
         );
 
-        if frame.intermission {
-            let l1 = format!("Kills: {} / {}", frame.kills, frame.total);
-            let l2 = format!("Secrets: {}", frame.secrets);
+        if state.intermission {
+            let l1 = format!("Kills: {} / {}", state.kills, state.total);
+            let l2 = format!("Secrets: {}", state.secrets);
             text_center(assets, page, &l1, 80, WHITE);
             text_center(assets, page, &l2, 96, WHITE);
             text_center(assets, page, "Press fire or jump to continue", 120, WHITE);
-        } else if frame.health <= 0.0 {
+        } else if state.health <= 0.0 {
             // red wash, pulsing via dt accumulator
             let a = (96.0 + 64.0 * (self.death_t * 2.0).sin()) as u8;
             wash(page, [160, 0, 0, a]);
@@ -133,18 +133,18 @@ impl Hud {
             text_center(assets, page, "Press Esc for menu", 100, WHITE);
         } else {
             // big numbers: health bottom-left, armor mid (green<=25/yellow<=50/red), ammo right-aligned
-            let hs = format!("{}", frame.health as i32);
+            let hs = format!("{}", state.health as i32);
             digits(assets, page, &hs, 8, PAGE_H as i32 - 28, WHITE);
-            let as_ = format!("{}", frame.armor as i32);
+            let as_ = format!("{}", state.armor as i32);
             digits(
                 assets,
                 page,
                 &as_,
                 96,
                 PAGE_H as i32 - 28,
-                armor_color(frame.armor),
+                armor_color(state.armor),
             );
-            let am = format!("{}", frame.ammo as i32);
+            let am = format!("{}", state.ammo as i32);
             let x = PAGE_W as i32 - 8 - am.len() as i32 * 24;
             digits(assets, page, &am, x, PAGE_H as i32 - 28, WHITE);
         }
@@ -314,13 +314,13 @@ mod tests {
         vec![0u8; PAGE_W * PAGE_H * 4]
     }
 
-    fn frame(health: f32, armor: f32, ammo: f32) -> Frame {
-        Frame {
+    fn frame(health: f32, armor: f32, ammo: f32) -> PlayerState {
+        PlayerState {
             map: "e1m1".into(),
             health,
             armor,
             ammo,
-            ..Frame::default()
+            ..PlayerState::default()
         }
     }
 

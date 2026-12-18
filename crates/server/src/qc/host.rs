@@ -12,7 +12,10 @@ use std::{
     any::Any,
     collections::{HashMap, HashSet},
     num::NonZeroU64,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
 };
 
 use glam::Vec3;
@@ -22,12 +25,23 @@ use quake_common::{
     game::{Effect, Sound},
 };
 
+use deerpunk_engine_sdk::EngineApi;
 use qcvm::{
     userdata::{AddrError, BuiltinArgs, ErasedContext, ErasedFunction, FnCall, QcType},
     BuiltinDef, EntityRef, EntityTypeDef, QcString, QcVm, Signature, Type, Value, VmType,
 };
 
+use super::{fields::Fields, words::Pool};
+
 const PI: f32 = std::f32::consts::PI;
+
+/// Process-wide edict generation counter: two Hosts (map loads) in the same
+/// process must never stamp the same generation, world slot included.
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_generation() -> u64 {
+    NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
 
 /// NetQuake point events: svc_tempentity, type, then three WriteCoord calls.
 /// Unlike QuakeWorld, a gunshot has no count byte.
@@ -157,14 +171,7 @@ impl Builtin {
                 Ok(Value::Float(if yaw < 0.0 { yaw + 360.0 } else { yaw }))
             }
             14 => {
-                let slot = match (1..host.entities.len()).find(|&s| host.entities[s].is_none()) {
-                    Some(slot) => slot,
-                    None => {
-                        host.entities.push(None);
-                        host.entities.len() - 1
-                    }
-                };
-                host.entities[slot] = Some(vec![Value::Void; host.num_fields]);
+                let slot = host.spawn();
                 Ok(Value::Entity(handle(slot)))
             }
             15 => {
@@ -172,7 +179,7 @@ impl Builtin {
                 if slot == 0 {
                     anyhow::bail!("remove(world)");
                 }
-                host.entities[slot] = None;
+                host.remove(slot);
                 Ok(Value::Void)
             }
             23 => {
@@ -211,10 +218,8 @@ impl Builtin {
             43 => Ok(Value::Float(args.float(0)?.abs())),
             47 => {
                 let start = host.slot(args.entity(0)?)?;
-                let next = host.entities[start + 1..]
-                    .iter()
-                    .position(|e| e.is_some())
-                    .map(|i| start + 1 + i);
+                let next =
+                    (start + 1..host.incarnations.len()).find(|&s| host.incarnations[s].is_some());
                 Ok(Value::Entity(next.map(handle).unwrap_or_default()))
             }
             81 => Ok(Value::Float(parse_float(string_arg(&args, 0).as_bytes()))),
@@ -248,29 +253,6 @@ fn parse_float(bytes: &[u8]) -> f32 {
         .find(|c: char| !matches!(c, '0'..='9' | '.' | '+' | '-' | 'e' | 'E'))
         .unwrap_or(s.len());
     s[..end].parse().unwrap_or(0.0)
-}
-
-/// Stores `value` into the dense field blob at `base`, growing the blob as needed
-/// (array fields like `stats[10]` extend past the last declared field offset).
-fn store_field_at(fields: &mut Vec<Value>, base: u16, value: Value) {
-    let base = base as usize;
-    match value {
-        Value::Vector(v) => {
-            let need = base + 3;
-            if fields.len() < need {
-                fields.resize(need, Value::Void);
-            }
-            for (i, c) in v.to_array().into_iter().enumerate() {
-                fields[base + i] = Value::Float(c);
-            }
-        }
-        value => {
-            if fields.len() <= base {
-                fields.resize(base + 1, Value::Void);
-            }
-            fields[base] = value;
-        }
-    }
 }
 
 /// The host side of the QuakeC runtime.
@@ -309,11 +291,17 @@ pub struct Host {
     /// Entity field name -> field offset (base for vectors/arrays).
     pub(crate) fields: HashMap<String, u16>,
 
-    /// Entity storage. Slot `0` is the world (always alive), slot `1` the
-    /// player; `None` marks a free slot. Engine id == slot == handle value.
-    entities: Vec<Option<Vec<Value>>>,
-    /// Field blob size used when spawning new entities.
-    num_fields: usize,
+    /// Entity storage: one `QuakeFields` component per live slot. Slot `0` is
+    /// the world (always alive), slot `1` the player. Engine id == slot ==
+    /// handle value.
+    pub(super) edicts: Fields,
+    /// String interning pool backing the words stored in `edicts`.
+    words: Pool,
+    /// Incarnation stamped at allocation, parallel to the entity slots: `None`
+    /// while
+    /// the slot is free. Drawn from [`NEXT_GENERATION`], strictly increasing
+    /// across reuse and across Host recreation in one process.
+    incarnations: Vec<Option<u64>>,
     /// Every registered host global address (scalar addresses: vector globals
     /// occupy offset, offset+1, offset+2).
     host_offsets: Vec<u16>,
@@ -340,7 +328,15 @@ impl Host {
     ///
     /// Pass [`Host::host_global_offsets`] to [`QcVm::add_host_globals`] before
     /// `prepare`.
+    #[cfg(test)]
     pub fn new(vm: &QcVm) -> anyhow::Result<Self> {
+        Self::with_api(vm, None)
+    }
+
+    /// Builds the host against a prepared VM and an optional engine API. With
+    /// an API, edict fields live in dynamic `QuakeFields` components in the
+    /// engine world; with `None`, the same slots run on flat in-memory backing.
+    pub fn with_api(vm: &QcVm, api: Option<&'static EngineApi>) -> anyhow::Result<Self> {
         // The engine hard-depends on these; foreign progs that lack them must
         // not run.
         for name in ["self", "other", "world", "time"] {
@@ -357,9 +353,12 @@ impl Host {
                 .ok_or_else(|| anyhow::format_err!("progs.dat has no global `{name}`"))?;
         }
 
-        let mut host = Self::build(vm.global_defs(), vm.field_defs(), |addr| {
-            vm.initial_global(addr).ok()
-        })?;
+        let mut host = Self::build(
+            vm.global_defs(),
+            vm.field_defs(),
+            |addr| vm.initial_global(addr).ok(),
+            api,
+        )?;
         // Engine-set values, independent of the progs initial contents.
         host.reset_engine_globals();
         Ok(host)
@@ -372,6 +371,7 @@ impl Host {
         global_defs: &[qcvm::GlobalDef],
         field_defs: &[qcvm::FieldDef],
         mut initial: impl FnMut(u16) -> Option<Value>,
+        api: Option<&'static EngineApi>,
     ) -> anyhow::Result<Self> {
         let mut values = HashMap::new();
         let mut types = HashMap::new();
@@ -426,7 +426,7 @@ impl Host {
         }
 
         let mut fields = HashMap::new();
-        let mut num_fields = 0usize;
+        let mut width = 0usize;
         for def in field_defs {
             let name = def
                 .name
@@ -437,18 +437,15 @@ impl Host {
                 fields.entry(name).or_insert(def.offset);
             }
             let span = if def.type_ == VmType::Vector { 3 } else { 1 };
-            num_fields = num_fields.max(def.offset as usize + span);
+            width = width.max(def.offset as usize + span);
         }
         let state_fields = ["nextthink", "frame", "think"]
             .into_iter()
             .all(|n| fields.contains_key(n))
             .then(|| (fields["nextthink"], fields["frame"], fields["think"]));
 
-        // Slot 0 = world, slot 1 = player.
-        let entities = vec![
-            Some(vec![Value::Void; num_fields]),
-            Some(vec![Value::Void; num_fields]),
-        ];
+        // Slot 0 = world, slot 1 = player; they hold the first incarnations.
+        let incarnations = vec![Some(next_generation()), Some(next_generation())];
 
         let builtins = Builtin::NAMES
             .iter()
@@ -463,7 +460,7 @@ impl Host {
                 )
             })
             .collect();
-        let host = Self {
+        let mut host = Self {
             map: None,
             models: vec![String::new()],
             sounds: Vec::new(),
@@ -475,18 +472,22 @@ impl Host {
             skill: 0.0,
             styles: HashMap::new(),
             fields,
-            num_fields,
             host_offsets: values.keys().copied().collect(),
             values,
             types,
             vector_roots,
             global_names,
-            entities,
+            edicts: Fields::new(api, width, field_defs)?,
+            words: Pool::new(field_defs, width),
+            incarnations,
             state_fields,
             builtins,
             rng: 0x9E3779B97F4A7C15,
             te: TeStream::default(),
         };
+        // World (0) and player (1) hold the first incarnations.
+        host.edicts.allocate(0);
+        host.edicts.allocate(1);
         Ok(host)
     }
 
@@ -541,11 +542,8 @@ impl Host {
         let Some(&base) = self.fields.get(key) else {
             return Vec3::ZERO;
         };
-        let Some(fields) = self.fields_of(id) else {
-            return Vec3::ZERO;
-        };
-        let comp = |i: usize| match fields.get(base as usize + i) {
-            Some(Value::Float(x)) => *x,
+        let comp = |i: usize| match self.read_word(id, base as usize + i) {
+            Value::Float(x) => x,
             _ => 0.0,
         };
         Vec3::new(comp(0), comp(1), comp(2))
@@ -570,14 +568,12 @@ impl Host {
         }
     }
 
-    /// Raw field `key` of entity `id`, `Value::Void` when unset or missing.
+    /// Unset fields have their declared type's zero value.
     pub(super) fn val(&self, id: usize, key: &str) -> Value {
         let Some(&base) = self.fields.get(key) else {
             return Value::Void;
         };
-        self.fields_of(id)
-            .and_then(|f| f.get(base as usize).cloned())
-            .unwrap_or(Value::Void)
+        self.read_word(id, base as usize)
     }
 
     /// Stores `value` in field `key` of entity `id` (no-op for removed
@@ -587,10 +583,7 @@ impl Host {
             debug_assert!(false, "unknown entity field `{key}`");
             return;
         };
-        let Some(fields) = self.fields_of_mut(id) else {
-            return;
-        };
-        store_field_at(fields, base, value);
+        self.store_word(id, base, value);
     }
 
     // -- resource API (engine/builtin-facing) --------------------------------
@@ -642,34 +635,69 @@ impl Host {
     /// Allocates an entity and returns its engine id (handle value).
     pub(super) fn spawn(&mut self) -> usize {
         // The world at 0 is permanent; start the search at the player slot.
-        let slot = match (1..self.entities.len()).find(|&s| self.entities[s].is_none()) {
+        let slot = match (1..self.incarnations.len()).find(|&s| self.incarnations[s].is_none()) {
             Some(slot) => slot,
             None => {
-                self.entities.push(None);
-                self.entities.len() - 1
+                self.incarnations.push(None);
+                self.incarnations.len() - 1
             }
         };
-        self.entities[slot] = Some(vec![Value::Void; self.num_fields]);
+        self.allocate(slot);
         slot
     }
 
     /// Frees an entity (the world is never freed). Unknown ids are ignored.
     pub(super) fn remove(&mut self, id: usize) {
-        if id == 0 || id >= self.entities.len() {
+        if id == 0 || id >= self.incarnations.len() {
             return;
         }
-        self.entities[id] = None;
+        self.edicts.remove(id);
+        self.incarnations[id] = None;
+    }
+
+    /// Incarnation of the edict allocated in slot `id` (`None` when the slot
+    /// is free or unknown). Strictly increases across removal and reuse, so a
+    /// stale engine id can be detected by comparing incarnations.
+    pub(super) fn incarnation(&self, id: usize) -> Option<u64> {
+        self.incarnations.get(id).copied().flatten()
+    }
+
+    /// String field `key` of entity `id`, borrowed straight from the field
+    /// blob (allocation-free); `""` for a free slot or missing field.
+    pub(super) fn string_field(&self, id: usize, key: &str) -> &str {
+        let Some(&base) = self.fields.get(key) else {
+            return "";
+        };
+        self.words.string(self.edicts.read(id, base as usize))
+    }
+
+    /// `classname` of entity `id`.
+    pub(super) fn classname(&self, id: usize) -> &str {
+        self.string_field(id, "classname")
+    }
+
+    /// Resolves a `(slot, generation)` handle to the storage slot of the live
+    /// incarnation it names; `None` for a freed or reused slot.
+    pub(super) fn resolve_edict(&self, slot: u32, generation: u64) -> Option<usize> {
+        let slot = slot as usize;
+        (self.incarnations.get(slot).copied().flatten() == Some(generation)).then_some(slot)
+    }
+
+    /// Allocates a fresh edict in `slot` and stamps the next generation.
+    fn allocate(&mut self, slot: usize) {
+        self.edicts.allocate(slot);
+        self.incarnations[slot] = Some(next_generation());
     }
 
     /// Whether `id` refers to a live entity (world 0 is always alive).
     pub(super) fn alive(&self, id: usize) -> bool {
-        matches!(self.entities.get(id), Some(Some(_)))
+        matches!(self.incarnations.get(id), Some(Some(_)))
     }
 
     /// Total entity slots including the world (id 0). Iterate `1..host.len()`
     /// to visit every non-world entity.
     pub(super) fn len(&self) -> usize {
-        self.entities.len()
+        self.incarnations.len()
     }
 
     // -- globals (engine-facing) ---------------------------------------------
@@ -693,12 +721,31 @@ impl Host {
 
     // -- internals -----------------------------------------------------------
 
-    fn fields_of(&self, id: usize) -> Option<&Vec<Value>> {
-        self.entities.get(id).and_then(|e| e.as_ref())
+    /// Decodes the word at `index` of slot `id`; `Value::Void` for a free slot
+    /// or an out-of-range index.
+    fn read_word(&self, slot: usize, index: usize) -> Value {
+        if !self.alive(slot) {
+            return Value::Void;
+        }
+        self.words.decode(index, self.edicts.read(slot, index))
     }
 
-    fn fields_of_mut(&mut self, id: usize) -> Option<&mut Vec<Value>> {
-        self.entities.get_mut(id).and_then(|e| e.as_mut())
+    /// Stores `value` at word `base` of slot `slot`; vectors spread over three
+    /// scalar words. Words past the declared width are dropped, free slots
+    /// ignore writes.
+    fn store_word(&mut self, slot: usize, base: u16, value: Value) {
+        match value {
+            Value::Vector(v) => {
+                for (i, c) in v.to_array().into_iter().enumerate() {
+                    let w = self.words.encode(Value::Float(c));
+                    self.edicts.write(slot, base as usize + i, w);
+                }
+            }
+            value => {
+                let w = self.words.encode(value);
+                self.edicts.write(slot, base as usize, w);
+            }
+        }
     }
 
     /// Resolves an entity handle to a storage slot; the world (`None`) is slot
@@ -708,7 +755,7 @@ impl Host {
             None => Ok(0),
             Some(h) => {
                 let slot = h.get() as usize;
-                if slot < self.entities.len() && self.entities[slot].is_some() {
+                if slot < self.incarnations.len() && self.incarnations[slot].is_some() {
                     Ok(slot)
                 } else {
                     Err(anyhow::format_err!("invalid or removed entity"))
@@ -803,15 +850,9 @@ impl ErasedContext for Host {
         _: &EntityTypeDef,
     ) -> Result<Value, AddrError<anyhow::Error>> {
         let slot = self.slot(ent).map_err(|e| AddrError::Other { error: e })?;
-        let fields = self.entities[slot].as_ref().expect("slot checked");
         let field = field as usize;
         let scalar = |i: usize| -> Result<f32, AddrError<anyhow::Error>> {
-            Ok(fields
-                .get(i)
-                .cloned()
-                .unwrap_or(Value::Void)
-                .or_zero(Type::Float)
-                .try_into()?)
+            Ok(self.read_word(slot, i).or_zero(Type::Float).try_into()?)
         };
         Ok(match ty {
             Type::Vector => Value::Vector(Vec3::new(
@@ -820,11 +861,7 @@ impl ErasedContext for Host {
                 scalar(field + 2)?,
             )),
             // Unwritten edict words are typed zeroes, including for QC !self.speed.
-            _ => fields
-                .get(field)
-                .cloned()
-                .unwrap_or(Value::Void)
-                .or_zero(ty),
+            _ => self.read_word(slot, field).or_zero(ty),
         })
     }
 
@@ -836,8 +873,7 @@ impl ErasedContext for Host {
         _: &EntityTypeDef,
     ) -> Result<(), AddrError<anyhow::Error>> {
         let slot = self.slot(ent).map_err(|e| AddrError::Other { error: e })?;
-        let fields = self.entities[slot].as_mut().expect("slot checked");
-        store_field_at(fields, field, value);
+        self.store_word(slot, field, value);
         Ok(())
     }
 
@@ -865,14 +901,12 @@ impl ErasedContext for Host {
             Value::Float(t) => t,
             _ => 0.0,
         };
-        let fields = self
-            .entities
-            .get_mut(slot)
-            .and_then(|e| e.as_mut())
-            .ok_or_else(|| anyhow::format_err!("OP_STATE: self is not alive"))?;
-        store_field_at(fields, nextthink, Value::Float(time + 0.1));
-        store_field_at(fields, frame_f, Value::Float(frame));
-        store_field_at(fields, think, think_fn);
+        if !self.alive(slot) {
+            anyhow::bail!("OP_STATE: self is not alive");
+        }
+        self.store_word(slot, nextthink, Value::Float(time + 0.1));
+        self.store_word(slot, frame_f, Value::Float(frame));
+        self.store_word(slot, think, think_fn);
         Ok(())
     }
 
@@ -946,9 +980,75 @@ mod tests {
             g("frametime", 12, VmType::Scalar(VmScalarType::Float)),
             g("msg_entity", 13, VmType::Scalar(VmScalarType::Entity)),
         ];
-        let mut host = Host::build(&globals, &fields, |_| None).expect("build");
+        let mut host = Host::build(&globals, &fields, |_| None, None).expect("build");
         host.reset_engine_globals();
         host
+    }
+
+    #[test]
+    fn incarnation_tracks_reuse() {
+        let mut host = test_host();
+        // World and player slots are allocated first, with distinct
+        // process-wide generations (exact values depend on prior tests).
+        let world_gen = host.incarnation(0).unwrap();
+        assert_ne!(host.incarnation(1), Some(world_gen));
+        assert_eq!(host.incarnation(2), None);
+        assert!(host.resolve_edict(0, world_gen).is_some());
+
+        let a = host.spawn();
+        let inc_a = host.incarnation(a).unwrap();
+        host.set(a, "classname", Value::String(QcString::new("monster")));
+        assert_eq!(host.classname(a), "monster");
+
+        host.remove(a);
+        assert_eq!(host.incarnation(a), None, "freed slot has no incarnation");
+        assert_eq!(host.classname(a), "", "freed slot has no classname");
+
+        // The lowest free slot is reused; its incarnation must not repeat.
+        let b = host.spawn();
+        assert_eq!(b, a, "lowest free slot reused");
+        assert!(
+            host.incarnation(b).unwrap() > inc_a,
+            "incarnation increases on reuse"
+        );
+        assert_eq!(
+            host.classname(b),
+            "",
+            "reused slot starts with a fresh blob"
+        );
+    }
+
+    #[test]
+    fn stale_handles_rejected_on_reuse() {
+        let mut host = test_host();
+        let id = host.spawn();
+        let gen = host.incarnation(id).unwrap();
+        assert_eq!(host.resolve_edict(id as u32, gen), Some(id));
+
+        host.remove(id);
+        assert_eq!(host.resolve_edict(id as u32, gen), None);
+
+        // Slot is reused with a strictly larger generation: the old handle
+        // stays stale, only the new one resolves.
+        let again = host.spawn();
+        assert_eq!(again, id, "lowest free slot reused");
+        let new_gen = host.incarnation(again).unwrap();
+        assert!(new_gen > gen);
+        assert_eq!(host.resolve_edict(id as u32, gen), None);
+        assert_eq!(host.resolve_edict(id as u32, new_gen), Some(id));
+    }
+
+    #[test]
+    fn generations_never_repeat_across_hosts() {
+        let host_a = test_host();
+        let mut host_b = test_host();
+        // World-slot generations must differ across Host recreation, and the
+        // counter keeps climbing for every later allocation.
+        let a_world = host_a.incarnation(0).unwrap();
+        let b_world = host_b.incarnation(0).unwrap();
+        assert_ne!(a_world, b_world);
+        let spawned = host_b.spawn();
+        assert!(host_b.incarnation(spawned).unwrap() > b_world);
     }
 
     #[test]
@@ -1003,12 +1103,6 @@ mod tests {
     #[test]
     fn array_field_grows_beyond_declared_fields() {
         let mut host = test_host();
-        // Writes past the declared field blob grow it instead of being dropped.
-        let mut blob = vec![Value::Void; 1];
-        store_field_at(&mut blob, 9, Value::Float(10.0));
-        assert_eq!(blob.len(), 10);
-        assert_eq!(blob[9], Value::Float(10.0));
-
         host.set(1, "stats", Value::Float(10.0));
         assert_eq!(host.f(1, "stats"), 10.0);
         assert_eq!(host.f(0, "stats"), 0.0, "other entities untouched");
@@ -1099,7 +1193,7 @@ mod tests {
             },
         )
         .expect("load real progs.dat");
-        let mut host = Host::new(&vm).expect("host");
+        let mut host = Host::with_api(&vm, None).expect("host");
         vm.add_host_globals(host.host_global_offsets());
         vm.prepare().expect("prepare");
 

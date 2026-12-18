@@ -15,9 +15,10 @@ mod palette;
 mod spr;
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 
+use crate::replicas::Actor as GameActor;
 use deerpunk_engine_sdk::engine::components::{
     MeshGroup, MultiMesh3D, TransformComponent, RENDER_LAYER_DEFAULT_DRAW,
 };
@@ -26,7 +27,7 @@ use deerpunk_engine_sdk::engine::resource::mesh::Mesh;
 use deerpunk_engine_sdk::engine::resource::mesh_handle::MeshHandle;
 use deerpunk_engine_sdk::{Component, EngineApi};
 use glam::{Mat3, Quat, Vec3};
-use quake_common::game::{Actor as GameActor, Frame};
+use quake_common::game::PlayerState;
 use quake_common::Vfs;
 
 const MDL_SHADER: &str = "file://shaders/actor.wgsl";
@@ -38,6 +39,8 @@ const MDL_VERTEX_SIZE: u32 = 32;
 /// One uploaded MDL model: every pose's interleaved bytes cached; one material
 /// per skin frame.
 struct MdlModel {
+    /// Pak path it was loaded from, to detect same-slot model replacement.
+    name: String,
     core: Rc<mdl::Mdl>,
     /// Material per skin frame (parallel to `core.skin_rgba`).
     skin_mats: Vec<MaterialHandle>,
@@ -49,6 +52,8 @@ struct MdlModel {
 
 /// One uploaded SPR model.
 struct SprModel {
+    /// Pak path it was loaded from, to detect same-slot model replacement.
+    name: String,
     core: Rc<spr::Spr>,
     /// One upload per (flat) frame member.
     frames: Vec<SprUpload>,
@@ -130,11 +135,12 @@ impl Actors {
     pub fn update(
         &mut self,
         api: &EngineApi,
-        frame: &Frame,
+        state: &PlayerState,
+        entities: &[GameActor],
         vfs: &Vfs,
         dt: f32,
     ) -> Result<(), String> {
-        self.state.update(api, frame, vfs, dt)
+        self.state.update(api, state, entities, vfs, dt)
     }
 
     /// Attach the first-person viewmodel to the local camera: every render,
@@ -179,7 +185,14 @@ impl State {
         }
     }
 
-    fn update(&mut self, api: &EngineApi, frame: &Frame, vfs: &Vfs, dt: f32) -> Result<(), String> {
+    fn update(
+        &mut self,
+        api: &EngineApi,
+        state: &PlayerState,
+        entities: &[GameActor],
+        vfs: &Vfs,
+        dt: f32,
+    ) -> Result<(), String> {
         let dt = dt.min(0.1).max(0.0);
         if self.palette.is_none() {
             self.palette = match palette::load(vfs) {
@@ -204,10 +217,10 @@ impl State {
         }
         self.fx_dot.ensure(api);
 
-        self.sync_models(frame, vfs, dt, api);
-        self.sync_viewmodel(frame, vfs, dt, api);
-        self.sync_sprites(frame, vfs, dt, api);
-        self.sync_effects(frame, api);
+        self.sync_models(entities, vfs, dt, api);
+        self.sync_viewmodel(state, vfs, dt, api);
+        self.sync_sprites(entities, vfs, dt, api);
+        self.sync_effects(state, api);
         Ok(())
     }
 
@@ -241,24 +254,31 @@ impl State {
 
     // ── MDL actors ────────────────────────────────────────────────
 
-    fn sync_models(&mut self, frame: &Frame, vfs: &Vfs, dt: f32, api: &EngineApi) {
-        let alive: HashSet<usize> = frame.entities.iter().map(|a| a.id).collect();
-        self.mdl_ents.retain_mut(|e| {
-            if alive.contains(&e.id) {
-                true
-            } else {
+    fn sync_models(&mut self, entities: &[GameActor], vfs: &Vfs, dt: f32, api: &EngineApi) {
+        let want: HashMap<usize, &GameActor> = entities
+            .iter()
+            .filter(|a| {
+                a.id != 1
+                    && a.model
+                        .model_path()
+                        .rsplit_once('.')
+                        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("mdl"))
+            })
+            .map(|a| (a.id, a))
+            .collect();
+        // Drop actors that vanished or switched models on the same slot id.
+        self.mdl_ents.retain_mut(|e| match want.get(&e.id) {
+            Some(a) if a.model.model_path() == e.model.name => true,
+            _ => {
                 destroy(api, e.world);
                 false
             }
         });
-        for actor in &frame.entities {
-            if actor.id == 1 || !actor.model.ends_with(".mdl") {
-                continue; // handled by sync_sprites
-            }
+        for actor in want.values() {
             match self.mdl_ents.iter_mut().find(|e| e.id == actor.id) {
                 Some(ent) => update_model_actor(ent, actor, dt, self.clock, api),
                 None => {
-                    if let Some(model) = self.load_model(api, vfs, &actor.model) {
+                    if let Some(model) = self.load_model(api, vfs, actor.model.model_path()) {
                         let mut ent = spawn_model(api, model, actor.id);
                         update_model_actor(&mut ent, actor, dt, self.clock, api);
                         self.mdl_ents.push(ent);
@@ -275,33 +295,36 @@ impl State {
         let pal = self.palette.as_ref()?;
         let bytes = vfs.read(name).ok()?;
         let core = mdl::parse(&bytes, name, &pal[..]).ok()?;
-        let model = upload_model(api, core, name);
+        let model = MdlModel {
+            name: name.to_string(),
+            ..upload_model(api, core, name)
+        };
         let model = Rc::new(model);
         self.models.insert(name.to_string(), model.clone());
         Some(model)
     }
 
-    fn sync_viewmodel(&mut self, frame: &Frame, vfs: &Vfs, dt: f32, api: &EngineApi) {
-        if frame.weapon_model.is_empty() {
+    fn sync_viewmodel(&mut self, state: &PlayerState, vfs: &Vfs, dt: f32, api: &EngineApi) {
+        if state.weapon_model.is_empty() {
             if let Some(ent) = self.view_model.take() {
                 destroy(api, ent.world);
             }
             self.view_model_name.clear();
             return;
         }
-        if frame.weapon_model != self.view_model_name {
+        if state.weapon_model != self.view_model_name {
             if let Some(ent) = self.view_model.take() {
                 destroy(api, ent.world);
             }
-            self.view_model_name = frame.weapon_model.clone();
-            if let Some(model) = self.load_model(api, vfs, &frame.weapon_model) {
+            self.view_model_name = state.weapon_model.clone();
+            if let Some(model) = self.load_model(api, vfs, &state.weapon_model) {
                 self.view_model = Some(spawn_model(api, model, usize::MAX));
             }
         }
         // Pose/skin come from the snapshot; the transform belongs to the local
         // camera via [`State::view`] (runs every render, not only on snapshot).
         if let Some(ent) = &mut self.view_model {
-            update_model_pose(ent, frame.weapon_frame, dt, api);
+            update_model_pose(ent, state.weapon_frame, dt, api);
         }
     }
 
@@ -319,26 +342,32 @@ impl State {
         }
     }
 
-    fn sync_sprites(&mut self, frame: &Frame, vfs: &Vfs, dt: f32, api: &EngineApi) {
-        let alive: HashSet<usize> = frame.entities.iter().map(|a| a.id).collect();
-        self.spr_ents.retain_mut(|e| {
-            if alive.contains(&e.id) {
-                true
-            } else {
+    fn sync_sprites(&mut self, entities: &[GameActor], vfs: &Vfs, dt: f32, api: &EngineApi) {
+        let want: HashMap<usize, &GameActor> = entities
+            .iter()
+            .filter(|a| {
+                a.model
+                    .model_path()
+                    .rsplit_once('.')
+                    .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("spr"))
+            })
+            .map(|a| (a.id, a))
+            .collect();
+        // Drop actors that vanished or switched models on the same slot id.
+        self.spr_ents.retain_mut(|e| match want.get(&e.id) {
+            Some(a) if a.model.model_path() == e.model.name => true,
+            _ => {
                 destroy(api, e.world);
                 false
             }
         });
         let quad = self.quad; // MeshHandle is Copy
-        for actor in &frame.entities {
-            if !actor.model.to_ascii_lowercase().ends_with(".spr") {
-                continue;
-            }
-            let Some(quad) = quad else { continue };
+        let Some(quad) = quad else { return };
+        for actor in want.values() {
             match self.spr_ents.iter_mut().find(|e| e.id == actor.id) {
                 Some(ent) => update_sprite_ent(ent, actor, dt, quad, api),
                 None => {
-                    if let Some(model) = self.load_sprite(api, vfs, &actor.model) {
+                    if let Some(model) = self.load_sprite(api, vfs, actor.model.model_path()) {
                         let mut ent = spawn_sprite(api, model, actor.id, quad);
                         update_sprite_ent(&mut ent, actor, dt, quad, api);
                         self.spr_ents.push(ent);
@@ -355,13 +384,16 @@ impl State {
         let pal = self.palette.as_ref()?;
         let bytes = vfs.read(name).ok()?;
         let core = spr::parse(&bytes, name, &pal[..]).ok()?;
-        let model = upload_sprite(api, core, name);
+        let model = SprModel {
+            name: name.to_string(),
+            ..upload_sprite(api, core, name)
+        };
         let model = Rc::new(model);
         self.sprites.insert(name.to_string(), model.clone());
         Some(model)
     }
 
-    fn sync_effects(&mut self, frame: &Frame, api: &EngineApi) {
+    fn sync_effects(&mut self, state: &PlayerState, api: &EngineApi) {
         let now = self.clock;
         self.fx.retain_mut(|f| {
             if f.active {
@@ -372,7 +404,7 @@ impl State {
             }
         });
         let quad = self.quad;
-        for e in &frame.effects {
+        for e in &state.effects {
             let Some(quad) = quad else { continue };
             let (dot, life, end) = classify_effect(e.kind);
             for i in 0..(e.count as usize).clamp(1, 48) {
@@ -638,6 +670,7 @@ fn upload_model(api: &EngineApi, core: mdl::Mdl, name: &str) -> MdlModel {
     let indices: Vec<u32> = (0..core.tris.len() as u32 * 3).collect();
     let (bmin, bmax) = core.bounds;
     MdlModel {
+        name: name.to_owned(),
         core: Rc::new(core),
         skin_mats,
         indices,
@@ -665,6 +698,7 @@ fn upload_sprite(api: &EngineApi, core: spr::Spr, name: &str) -> SprModel {
         }
     }
     SprModel {
+        name: name.to_owned(),
         core: Rc::new(core),
         frames,
     }

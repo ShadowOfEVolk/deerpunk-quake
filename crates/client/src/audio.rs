@@ -1,7 +1,7 @@
 //! Quake sound: original PAK WAVs (via the host VFS) played through the
 //! engine's spatial-audio pipeline.
 //!
-//! [`Audio::update`] receives the server's per-frame [`Frame::sounds`] and
+//! [`Audio::update`] receives the server's per-tick [`PlayerState::sounds`] and
 //! drives the SDK audio API:
 //! - channels 0-4 (AUTO/WEAPON/VOICE/ITEM/BODY) are one-shot 3D events;
 //! - channels 5-6 (AMBIENT/STATIC) are loops: started via `start_attached`,
@@ -27,7 +27,7 @@ use deerpunk_engine_sdk::ffi::audio_provider::{
     AudioProviderParam,
 };
 use deerpunk_engine_sdk::EngineApi;
-use quake_common::game::{Frame, Sound};
+use quake_common::game::{PlayerState, Sound};
 use quake_common::Vfs;
 
 mod wav;
@@ -485,7 +485,7 @@ fn preload_sample(vfs: &Vfs, path: &str) {
 }
 
 // ---------------------------------------------------------------------------
-// Gamelib-side API: drive the engine audio calls from Frame.sounds.
+// Gamelib-side API: drive the engine audio calls from PlayerState.sounds.
 // ---------------------------------------------------------------------------
 
 /// A looping voice we started on a Quake loop slot.
@@ -512,7 +512,12 @@ impl Audio {
         }
     }
 
-    pub fn update(&mut self, api: &EngineApi, frame: &Frame, vfs: &Vfs) -> Result<(), String> {
+    pub fn update(
+        &mut self,
+        api: &EngineApi,
+        state: &PlayerState,
+        vfs: &Vfs,
+    ) -> Result<(), String> {
         if !self.installed && !self.install_failed {
             let vtable = provider_vtable();
             // `set_provider` copies the vtable; the stack temporary is fine.
@@ -527,11 +532,11 @@ impl Audio {
         }
 
         // Warm the decode cache before the play calls below hit the provider.
-        for s in &frame.sounds {
+        for s in &state.sounds {
             preload_sample(vfs, &pak_path(&s.name));
         }
 
-        for s in &frame.sounds {
+        for s in &state.sounds {
             let name = pak_path(&s.name);
             let vol = s.volume.clamp(0.0, 1.0);
             if is_loop(s) {

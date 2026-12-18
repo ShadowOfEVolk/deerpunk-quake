@@ -6,9 +6,7 @@
 //! Gameplay loop: every frame the client reads input — physical keys plus
 //! Quake console `+/-` commands (`+forward`..`-jump`) so headless
 //! `+action`/`wait` automation works — builds a [`Cmd`](quake_common::game::Cmd)
-//! and exchanges it over the native engine usercmd/blob link
-//! ([`Client`](quake_common::game::Client), Bridge peer) for the server's
-//! [`Frame`](quake_common::game::Frame).
+//! and sends it as a native UserCmd. Replicated entities are sampled at render time.
 //! Movement/attack/weapon impulses/jump go up; the camera follows
 //! `frame.eye` with view angles from local input plus server snap
 //! corrections (teleports, respawn, death cam, intermission). `Esc` toggles
@@ -24,6 +22,7 @@ mod audio;
 mod flycam;
 mod overlay;
 pub mod render;
+mod replicas;
 
 use std::cell::{Cell, RefCell};
 
@@ -37,8 +36,9 @@ use deerpunk_engine_sdk::{
     install_engine, install_gamelib_logger, ClientInitData, EngineApi,
 };
 use glam::{Quat, Vec3};
-use quake_common::game::{Client, Cmd, Frame};
+use quake_common::game::{Client, Cmd, PlayerState};
 use quake_common::predict::Prediction;
+use replicas::Actor;
 
 use crate::flycam::FlyCam;
 
@@ -88,7 +88,7 @@ thread_local! {
 
 struct ClientState {
     api: Option<&'static EngineApi>,
-    /// Native usercmd/blob game link (Bridge peer); opened on first in-game frame.
+    /// Native user command channel, opened on the first in-game frame.
     client: Option<Client>,
     /// Root of the real id1 dir, shared by map parse + entity/audio reads.
     vfs: Option<quake_common::Vfs>,
@@ -96,7 +96,9 @@ struct ClientState {
     audio: Option<audio::Audio>,
     overlay: Option<overlay::Overlay>,
     /// The most recent server frame (camera + dispatch source).
-    frame: Option<Frame>,
+    frame: Option<PlayerState>,
+    entities: Vec<Actor>,
+    replica_ids: Vec<u64>,
     prediction: Prediction,
     predicted_eye: Option<[f32; 3]>,
     /// Local view angles in Quake convention: pitch deg positive down,
@@ -147,6 +149,8 @@ impl Default for ClientState {
             audio: None,
             overlay: None,
             frame: None,
+            entities: Vec::new(),
+            replica_ids: Vec::new(),
             prediction: Prediction::default(),
             predicted_eye: None,
             angles: [0.0; 3],
@@ -377,9 +381,8 @@ fn start_listen_map(api: &EngineApi, st: &mut ClientState, name: &str) {
     st.started = true;
 }
 
-/// Exchange a command for the server frame, reconcile angles (teleport /
-/// respawn / death cam / intermission), then dispatch the frame to the
-/// actors, audio, overlay and brush-sync slices.
+/// Send input and reconcile the local view, audio and HUD. World entities
+/// are sampled separately after engine interpolation in `client_pre_render`.
 fn exchange_and_dispatch(api: &EngineApi, st: &mut ClientState, cmd: &mut Cmd, dt: f32) {
     let Some(client) = st.client.as_mut() else {
         return;
@@ -414,10 +417,13 @@ fn exchange_and_dispatch(api: &EngineApi, st: &mut ClientState, cmd: &mut Cmd, d
     st.frame = Some(frame);
 }
 
-fn dispatch_frame(api: &EngineApi, st: &mut ClientState, frame: &Frame, cmd: &mut Cmd, dt: f32) {
-    if st.actors.is_none() {
-        st.actors = Some(actors::Actors::new());
-    }
+fn dispatch_frame(
+    api: &EngineApi,
+    st: &mut ClientState,
+    frame: &PlayerState,
+    cmd: &mut Cmd,
+    dt: f32,
+) {
     if st.audio.is_none() {
         st.audio = Some(audio::Audio::new());
     }
@@ -428,11 +434,6 @@ fn dispatch_frame(api: &EngineApi, st: &mut ClientState, frame: &Frame, cmd: &mu
         log::error!("[quake-cl] id1 unavailable — entity/audio rendering skipped");
         return;
     };
-    if let Some(a) = &mut st.actors {
-        if let Err(e) = a.update(api, frame, vfs, dt) {
-            log::error!("[quake-cl] actors: {e}");
-        }
-    }
     if let Some(a) = &mut st.audio {
         if let Err(e) = a.update(api, frame, vfs) {
             log::error!("[quake-cl] audio: {e}");
@@ -445,10 +446,6 @@ fn dispatch_frame(api: &EngineApi, st: &mut ClientState, frame: &Frame, cmd: &mu
     {
         log::info!("[quake-cl] overlay requests map '{map}'");
         start_listen_map(api, st, &map);
-    }
-    // Brush movers arrive with the frame; sync once this map's geometry is up.
-    if st.loaded_map.as_deref() == Some(frame.map.as_str()) {
-        render::sync_brushes(api, frame);
     }
 }
 
@@ -690,6 +687,11 @@ extern "C" fn cmd_button(
 pub extern "C" fn client_init(data: ClientInitData) {
     let api = install_engine(data.ctx, data.resolver);
     let _ = install_gamelib_logger(api);
+    quake_common::replica::register(api);
+    if let Err(e) = quake_common::game::init_client(api) {
+        log::error!("[quake-cl] user messages: {e}");
+        return;
+    }
     let _ = api.cvar.register("cl_spectator", "0", 0);
     let _ = api.cmd.register("map", cmd_map, std::ptr::null_mut());
     let _ = api
@@ -728,19 +730,25 @@ pub extern "C" fn client_frame(delta_time: f32) {
 /// Host calls this right before scene extract: keep the camera entity in
 /// sync, settle map loads/switches, feed the renderer's per-frame PVS.
 #[no_mangle]
-pub extern "C" fn client_pre_render(_delta_time: f32) {
+pub extern "C" fn client_pre_render(delta_time: f32) {
     with_state(|st| {
         let Some(api) = st.api else {
             return;
         };
         drive_map_load(api, st);
         ensure_view_entities(api, st);
-        write_camera(api, st);
-        if let Some(actors) = &mut st.actors {
-            if !st.paused {
-                actors.tick(api, _delta_time);
+        if let (Some(state), Some(vfs)) = (&mut st.frame, &st.vfs) {
+            replicas::collect(api, &mut st.replica_ids, &mut st.entities);
+            let actors = st.actors.get_or_insert_with(actors::Actors::new);
+            let dt = if st.paused { 0.0 } else { delta_time };
+            if let Err(e) = actors.update(api, state, &st.entities, vfs, dt) {
+                log::error!("[quake-cl] actors: {e}");
             }
+            state.effects.clear();
+            actors.tick(api, dt);
+            render::sync_brushes(api, state, &st.entities);
         }
+        write_camera(api, st);
         if let (Some(cam), Some(map)) = (st.cam, st.map.as_ref()) {
             render::update_frame(api, map, cam.position, st.elapsed);
         }
@@ -753,6 +761,9 @@ pub extern "C" fn client_pre_render(_delta_time: f32) {
 #[no_mangle]
 pub extern "C" fn client_scene_flushed() {
     with_state(|st| {
+        quake_common::game::clear_client();
+        st.entities.clear();
+        st.client = None;
         st.cam_entity = 0;
         st.needs_unload = st.loaded_map.is_some();
         st.frame = None;

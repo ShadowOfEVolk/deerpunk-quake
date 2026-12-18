@@ -1,27 +1,30 @@
-//! Single-player wire contract shared by the server (sim) and client
-//! (renderer) gamelibs: the `Cmd`/`Frame` types plus their transport over the
-//! native Deerpunk SDK `api.net` channel.
+//! Player-only wire contract shared by the server (sim) and client
+//! (renderer) gamelibs, riding native Deerpunk SDK user messages.
 //!
-//! No sockets, no session discovery: both ends talk to the local listen server
-//! through the engine's loopback net (single-player client = player slot 0).
-//! Input rides the native 64-byte [`UserCmd`] channel
-//! (`api.net.send_usercmd`/`get_usercmd`, slot 0), and the authoritative
-//! per-tick `Frame` rides a reliable bounded blob (`api.net.blob_send`/
-//! `blob_take`). `Cmd` rides surfaced `UserCmd` fields the host preserves
-//! through its decode→encode pass: yaw/pitch, forward/side axes, `paused` +
-//! `impulse` in spare button bits, roll on the reserved axis. `Server::receive`
-//! is nonblocking: `Ok(None)` when the engine has no pending input this pump.
-//! `Client::exchange` sends the latest `Cmd` and drains the most recent
-//! authoritative `Frame` (latest wins). `Frame.styles` carries dynamic QC
-//! lightstyle overrides so the client can sync animated light patterns.
+//! Both ends talk to the local listen server (single-player client = player
+//! slot 0). Input rides the native 64-byte [`UserCmd`] channel
+//! (`api.net.send_usercmd`/`get_usercmd`); authoritative player state and
+//! events ride registered user messages (`api.net.um_*`). `Cmd` rides
+//! surfaced `UserCmd` fields the host preserves through its decode→encode
+//! pass: yaw/pitch, forward/side axes, `paused` + `impulse` in spare button
+//! bits, roll on the reserved axis. `Server::receive` is nonblocking:
+//! `Ok(None)` when the engine has no pending input this pump.
+//!
+//! [`PlayerState`] is never serialized whole: the server splits it into
+//! per-topic messages — a per-tick prediction payload, a HUD payload sent on
+//! change, and separate one-shot sound/effect/centerprint/changelevel/
+//! fixangle and persistent lightstyle messages. One-shots are consumed by
+//! `send` (ownership) and by `Client::exchange` (drained queues), so they
+//! never replay. Entity replicas are not part of this contract.
 
-use deerpunk_engine_common::network::blob::MAX_BLOB_BYTES;
 use deerpunk_engine_common::network::{
     UserCmd, AXIS_COUNT, AXIS_FORWARD, AXIS_RESERVED, AXIS_SIDE, BUTTON_ATTACK, BUTTON_JUMP,
     USERCMD_SIZE,
 };
 use deerpunk_engine_sdk::api::net::UsercmdSend;
 use deerpunk_engine_sdk::EngineApi;
+use std::collections::HashMap;
+use std::sync::Mutex;
 
 /// Custom UserCmd button bits for Quake-only input, above the engine's 12
 /// defined buttons (bits 0..11). The host carries the full `buttons` u64 and
@@ -32,6 +35,83 @@ const QUAKE_IMPULSE_SHIFT: u32 = 13;
 /// Roll (degrees) on the reserved axis, normalized so a ±90° roll maps to
 /// [-1,1] (the axis is a unit fraction).
 const ROLL_TO_AXIS: f32 = 90.0;
+
+// ---------------------------------------------------------------------------
+// user messages: registration order IS the wire contract
+// ---------------------------------------------------------------------------
+
+pub const UM_PLAYER_STATE: &str = "dp_player_state";
+pub const UM_PLAYER_HUD: &str = "dp_player_hud";
+pub const UM_SOUND: &str = "dp_sound";
+pub const UM_EFFECT: &str = "dp_effect";
+pub const UM_CENTERPRINT: &str = "dp_centerprint";
+pub const UM_CHANGELEVEL: &str = "dp_changelevel";
+pub const UM_LIGHTSTYLE: &str = "dp_lightstyle";
+pub const UM_FIXANGLE: &str = "dp_fixangle";
+
+/// The full registry in registration order. Server and client both call
+/// [`register_user_messages`], which walks this exact list, so ids line up.
+/// Re-registering a name is a no-op.
+const MESSAGES: [(&str, i16); 8] = [
+    (UM_PLAYER_STATE, 41), // u32 + 3*f32*3 + bool
+    (UM_PLAYER_HUD, -1),   // bincode HudWire
+    (UM_SOUND, -1),        // bincode Sound
+    (UM_EFFECT, -1),       // bincode Effect (fixed in practice)
+    (UM_CENTERPRINT, -1),
+    (UM_CHANGELEVEL, -1),
+    (UM_LIGHTSTYLE, -1),
+    (UM_FIXANGLE, 12), // fixed: 3*f32
+];
+
+/// Register every game message, in order. Called by both `Server::open` and
+/// [`init_client`]; identical order on both sides is what makes ids match.
+pub fn register_user_messages(api: &EngineApi) -> Result<(), String> {
+    for (name, size) in MESSAGES {
+        api.net.um_register(name, size)?;
+    }
+    Ok(())
+}
+
+/// Variable-length strings on the wire: u16 length prefix + UTF-8, truncated
+/// at a char boundary. Decoding rejects short input instead of panicking.
+fn encode_str(out: &mut Vec<u8>, s: &str) {
+    let s = truncate_utf8(s, 255);
+    out.extend_from_slice(&(s.len() as u16).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn decode_str(data: &[u8]) -> Result<String, String> {
+    if data.len() < 2 {
+        return Err("string message: truncated".into());
+    }
+    let n = u16::from_le_bytes([data[0], data[1]]) as usize;
+    if data.len() < 2 + n {
+        return Err("string message: truncated".into());
+    }
+    String::from_utf8(data[2..2 + n].to_vec()).map_err(|e| format!("string message: {e}"))
+}
+
+fn truncate_utf8(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn encode<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, String> {
+    bincode::serialize(value).map_err(|e| format!("serialize: {e}"))
+}
+fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+    bincode::deserialize(bytes).map_err(|e| format!("deserialize: {e}"))
+}
+
+// ---------------------------------------------------------------------------
+// shared types
+// ---------------------------------------------------------------------------
 
 /// Quake view/velocity vector (degrees/fractions).
 pub type V = [f32; 3];
@@ -50,9 +130,11 @@ pub struct Cmd {
     pub paused: bool,
 }
 
-/// Snapshot the server sends back after each tick.
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-pub struct Frame {
+/// Authoritative player state for the local HUD and prediction, plus the
+/// tick's one-shot events. Never serialized whole: the server splits it into
+/// per-topic user messages (see the `UM_*` constants).
+#[derive(Clone, Debug, Default)]
+pub struct PlayerState {
     pub map: String,
     pub eye: V,
     pub angles: V,
@@ -65,7 +147,6 @@ pub struct Frame {
     pub weapon: u32,
     pub weapon_model: String,
     pub weapon_frame: usize,
-    pub entities: Vec<Actor>,
     pub sounds: Vec<Sound>,
     pub effects: Vec<Effect>,
     pub message: String,
@@ -76,9 +157,8 @@ pub struct Frame {
     pub intermission: bool,
     /// Active dynamic QC lightstyles for this tick: `(style index, pattern)`.
     pub styles: Vec<(usize, String)>,
-    /// Sequence of the last UserCmd the server applied to produce this frame
-    /// (i.e. the `Client::sequence()` value that drove this tick). The client
-    /// uses it to learn how many of its sent commands led the sim it sees.
+    /// Sequence of the last UserCmd the server applied to produce this state
+    /// (i.e. the `Client::sequence()` value that drove this tick).
     pub ack: u32,
     /// Authoritative player velocity (world units/sec).
     pub velocity: V,
@@ -86,18 +166,62 @@ pub struct Frame {
     pub grounded: bool,
 }
 
-/// A renderable entity replica (externally-visual only; the sim owns truth).
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-pub struct Actor {
-    pub id: usize,
-    pub model: String,
-    pub origin: V,
-    pub angles: V,
-    pub frame: usize,
-    pub skin: usize,
-    pub effects: u32,
+/// Prediction payload: everything `predict::Prediction` consumes, per tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct PredWire {
+    ack: u32,
+    eye: V,
+    angles: V,
+    velocity: V,
+    grounded: bool,
 }
 
+/// Persistent HUD payload, sent on change.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct HudWire {
+    map: String,
+    health: f32,
+    armor: f32,
+    ammo: f32,
+    items: u32,
+    weapon: u32,
+    weapon_model: String,
+    weapon_frame: usize,
+    kills: i32,
+    total: i32,
+    secrets: i32,
+    intermission: bool,
+}
+
+impl PlayerState {
+    fn hud(&self) -> HudWire {
+        HudWire {
+            map: self.map.clone(),
+            health: self.health,
+            armor: self.armor,
+            ammo: self.ammo,
+            items: self.items,
+            weapon: self.weapon,
+            weapon_model: self.weapon_model.clone(),
+            weapon_frame: self.weapon_frame,
+            kills: self.kills,
+            total: self.total,
+            secrets: self.secrets,
+            intermission: self.intermission,
+        }
+    }
+    fn pred(&self) -> PredWire {
+        PredWire {
+            ack: self.ack,
+            eye: self.eye,
+            angles: self.angles,
+            velocity: self.velocity,
+            grounded: self.grounded,
+        }
+    }
+}
+
+/// A one-shot sound event (externally-visual only; the sim owns truth).
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Sound {
     pub name: String,
@@ -108,19 +232,13 @@ pub struct Sound {
     pub channel: i32,
 }
 
+/// A one-shot particle effect event.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Effect {
     pub origin: V,
     pub kind: u8,
     pub count: u8,
     pub color: u8,
-}
-
-fn encode<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, String> {
-    bincode::serialize(value).map_err(|e| format!("serialize: {e}"))
-}
-fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
-    bincode::deserialize(bytes).map_err(|e| format!("deserialize: {e}"))
 }
 
 /// Pack a `Cmd` into the native UserCmd. Everything rides surfaced `UserCmd`
@@ -166,52 +284,38 @@ fn unpack_cmd(buf: &[u8; USERCMD_SIZE]) -> Result<Cmd, String> {
     })
 }
 
-/// Fold a freshly produced `Frame` into the coalesced pending frame: the
-/// newest tick supersedes all state, while one-shot events (sounds, effects)
-/// and the latest non-empty message/changelevel are retained so nothing the
-/// sim produced between sends is dropped by coalescing.
-fn coalesce(dst: &mut Frame, mut src: Frame) {
-    src.forced_view = src.forced_view.or(dst.forced_view);
-    dst.sounds.append(&mut src.sounds);
-    dst.effects.append(&mut src.effects);
-    std::mem::swap(&mut dst.sounds, &mut src.sounds);
-    std::mem::swap(&mut dst.effects, &mut src.effects);
-    if src.message.is_empty() {
-        src.message = std::mem::take(&mut dst.message);
-    }
-    if src.changelevel.is_empty() {
-        src.changelevel = std::mem::take(&mut dst.changelevel);
-    }
-    *dst = src;
-}
+// ---------------------------------------------------------------------------
+// server side
+// ---------------------------------------------------------------------------
 
 /// Server side of the local exchange: publishes input to the sim and the
-/// authoritative `Frame` back to the single-player client (slot 0).
+/// authoritative [`PlayerState`] back to the single-player client (slot 0)
+/// as user messages.
 pub struct Server {
     api: &'static EngineApi,
-    /// Fixed blob id for the whole coalesced frame stream. The engine rejects
-    /// a blob whose id is still queued/in flight, which is exactly the
-    /// backpressure that keeps only ONE frame ever outstanding: a stale frame
-    /// simply stalls its slot and lets the newer one supersede it.
-    frame_id: u64,
-    /// Sequence of the last usercmd received, echoed back as `Frame::ack`.
+    /// Sequence of the last usercmd received, echoed back as `PlayerState::ack`.
     ack: u32,
-    /// Newest authoritative frame not yet accepted by the channel.
-    pending: Option<Frame>,
-    /// Encoded form of `pending` (encoded once per produced frame, reused
-    /// across flush retries instead of re-serializing on every tick).
-    pending_bytes: Option<Vec<u8>>,
+    /// Last centerprint sent; a persistent message only ships on change.
+    last_message: Option<String>,
+    /// Last HUD payload bytes sent; a persistent snapshot only ships on change.
+    last_hud: Option<Vec<u8>>,
+    /// Lightstyles already sent: style → pattern. A style only ships when its
+    /// pattern changes; styles absent from a tick's list keep the old value.
+    styles: HashMap<usize, String>,
 }
 
 impl Server {
-    /// Wrap the engine SDK handle. Call once in `server_init`.
+    /// Wrap the engine SDK handle and register the game user messages. Call
+    /// once in `server_init`; the registration order must match the client's,
+    /// which [`register_user_messages`] guarantees.
     pub fn open(api: &'static EngineApi) -> Result<Self, String> {
+        register_user_messages(api)?;
         Ok(Server {
             api,
-            frame_id: 1,
             ack: 0,
-            pending: None,
-            pending_bytes: None,
+            last_message: None,
+            last_hud: None,
+            styles: HashMap::new(),
         })
     }
 
@@ -222,8 +326,8 @@ impl Server {
         match self.api.net.get_usercmd(0, &mut buf) {
             Ok(()) => {
                 // The engine assigns each sent cmd a sequence on the wire;
-                // record it so `Frame::ack` names exactly the cmd this acked
-                // state was ticked from.
+                // record it so `PlayerState::ack` names exactly the cmd this
+                // acked state was ticked from.
                 if let Some(uc) = UserCmd::decode(&buf) {
                     self.ack = uc.sequence;
                 }
@@ -233,57 +337,188 @@ impl Server {
         }
     }
 
-    /// Coalesce the tick's authoritative `Frame` for the local client (slot
-    /// 0): state is superseded by the newest tick while one-shot events
-    /// accumulate, then the single in-flight blob slot is retried. Frames
-    /// beyond the engine blob ceiling return an error rather than silently
-    /// truncating.
-    ///
-    /// shortcut: accumulated events are bounded only by the short in-flight
-    /// window (the engine paces and drains the blob fast); a client that
-    /// stopped draining entirely would grow sounds/effects past the ceiling,
-    /// which then errors rather than truncates.
-    pub fn send(&mut self, mut f: Frame) -> Result<(), String> {
-        f.ack = self.ack;
-        match self.pending.as_mut() {
-            None => self.pending = Some(f),
-            Some(p) => coalesce(p, f),
+    /// Split `state` into per-topic user messages for the local client
+    /// (slot 0). Prediction data ships every tick; HUD and lightstyles only
+    /// on change. One-shot events (sounds, effects, fixangle, changelevel,
+    /// and a changed centerprint) are consumed here — the caller builds a
+    /// fresh `PlayerState` per tick and must not re-send this one.
+    pub fn send(&mut self, mut state: PlayerState) -> Result<(), String> {
+        state.ack = self.ack;
+        self.api
+            .net
+            .um_send_slot(0, UM_PLAYER_STATE, &encode(&state.pred())?)?;
+
+        let hud = state.hud();
+        let hud_bytes = encode(&hud)?;
+        if self.last_hud.as_deref() != Some(hud_bytes.as_slice()) {
+            self.api.net.um_send_slot(0, UM_PLAYER_HUD, &hud_bytes)?;
+            self.last_hud = Some(hud_bytes);
         }
-        let bytes = encode(self.pending.as_ref().expect("pending set above"))?;
-        if bytes.len() > MAX_BLOB_BYTES {
-            self.pending = None;
-            self.pending_bytes = None;
-            return Err(format!(
-                "frame {} bytes exceeds engine blob ceiling {MAX_BLOB_BYTES}",
-                bytes.len()
-            ));
+
+        for sound in state.sounds {
+            let sound = Sound {
+                name: truncate_utf8(&sound.name, 255).to_string(),
+                ..sound
+            };
+            self.api.net.um_send_slot(0, UM_SOUND, &encode(&sound)?)?;
         }
-        self.pending_bytes = Some(bytes);
+        for effect in state.effects {
+            self.api.net.um_send_slot(0, UM_EFFECT, &encode(&effect)?)?;
+        }
+        if let Some(view) = state.forced_view {
+            self.api.net.um_send_slot(0, UM_FIXANGLE, &encode(&view)?)?;
+        }
+        if !state.changelevel.is_empty() {
+            let mut bytes = Vec::new();
+            encode_str(&mut bytes, &state.changelevel);
+            self.api.net.um_send_slot(0, UM_CHANGELEVEL, &bytes)?;
+        }
+        if self.last_message.as_deref().unwrap_or_default() != state.message {
+            let mut bytes = Vec::new();
+            encode_str(&mut bytes, &state.message);
+            self.api.net.um_send_slot(0, UM_CENTERPRINT, &bytes)?;
+            self.last_message = Some(state.message);
+        }
+        for (style, pattern) in state.styles {
+            let pattern = truncate_utf8(&pattern, 255).to_string();
+            if self.styles.get(&style) != Some(&pattern) {
+                let mut bytes = Vec::new();
+                bytes.extend_from_slice(&(style as u32).to_le_bytes());
+                encode_str(&mut bytes, &pattern);
+                self.api.net.um_send_slot(0, UM_LIGHTSTYLE, &bytes)?;
+                self.styles.insert(style, pattern);
+            }
+        }
         Ok(())
     }
 
-    /// Retry pushing the coalesced frame. A rejected send (id still in
-    /// flight, peer idle, full queue) is only "try again next tick", never an
-    /// error — the pending frame is kept and superseded by `send`.
-    pub fn flush(&mut self) {
-        let Some(bytes) = self.pending_bytes.as_ref() else {
-            return;
-        };
-        if self.api.net.blob_send(0, self.frame_id, bytes) {
-            // A delayed chunk must never join a newer snapshot.
-            self.frame_id = self.frame_id.wrapping_add(1).max(1);
-            self.pending = None;
-            self.pending_bytes = None;
-        }
-    }
-
-    /// Drop the coalesced frame and ack on a level restart so stale old-map
-    /// events never leak into the new map.
+    /// Drop change-detection caches on a level restart so stale old-map
+    /// persistent state (centerprint, lightstyles, HUD) re-syncs fresh.
     pub fn reset(&mut self) {
-        self.pending = None;
-        self.pending_bytes = None;
         self.ack = 0;
+        self.last_message = None;
+        self.last_hud = None;
+        self.styles.clear();
     }
+}
+
+// ---------------------------------------------------------------------------
+// client side
+// ---------------------------------------------------------------------------
+
+/// Everything the client hooks have received since the last `exchange`.
+/// Hooks run on the engine's net thread path, so this lives behind a global
+/// mutex keyed by nothing (single-player = one client).
+#[derive(Default)]
+struct Rx {
+    hud: HudWire,
+    pred: PredWire,
+    message: String,
+    changelevel: Option<String>,
+    fixangle: Option<V>,
+    sounds: Vec<Sound>,
+    effects: Vec<Effect>,
+    styles: Vec<(usize, String)>,
+    /// Set by every hook; `exchange` returns `None` while clear.
+    dirty: bool,
+}
+
+static RX: Mutex<Option<Rx>> = Mutex::new(None);
+
+fn rx_apply(f: impl FnOnce(&mut Rx)) {
+    let mut guard = RX.lock().unwrap();
+    let rx = guard.get_or_insert_with(Rx::default);
+    f(rx);
+    rx.dirty = true;
+}
+
+extern "C" fn hook_player_state(_name: *const u8, _len: usize, data: *const u8, len: usize) {
+    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+    if let Ok(pred) = decode::<PredWire>(bytes) {
+        rx_apply(|rx| rx.pred = pred);
+    }
+}
+
+extern "C" fn hook_player_hud(_name: *const u8, _len: usize, data: *const u8, len: usize) {
+    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+    if let Ok(hud) = decode::<HudWire>(bytes) {
+        rx_apply(|rx| rx.hud = hud);
+    }
+}
+
+extern "C" fn hook_sound(_name: *const u8, _len: usize, data: *const u8, len: usize) {
+    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+    if let Ok(sound) = decode::<Sound>(bytes) {
+        rx_apply(|rx| rx.sounds.push(sound));
+    }
+}
+
+extern "C" fn hook_effect(_name: *const u8, _len: usize, data: *const u8, len: usize) {
+    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+    if let Ok(effect) = decode::<Effect>(bytes) {
+        rx_apply(|rx| rx.effects.push(effect));
+    }
+}
+
+extern "C" fn hook_centerprint(_name: *const u8, _len: usize, data: *const u8, len: usize) {
+    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+    if let Ok(message) = decode_str(bytes) {
+        rx_apply(|rx| rx.message = message);
+    }
+}
+
+extern "C" fn hook_changelevel(_name: *const u8, _len: usize, data: *const u8, len: usize) {
+    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+    if let Ok(map) = decode_str(bytes) {
+        rx_apply(|rx| rx.changelevel = Some(map));
+    }
+}
+
+/// Lightstyle payload: u32 style LE, u16 length, UTF-8 pattern (hand-decoded,
+/// not bincode — mirrors `Server::send`'s writer).
+extern "C" fn hook_lightstyle(_name: *const u8, _len: usize, data: *const u8, len: usize) {
+    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+    if bytes.len() < 6 {
+        return;
+    }
+    let style = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    if let Ok(pattern) = decode_str(&bytes[4..]) {
+        rx_apply(|rx| {
+            if let Some((_, old)) = rx.styles.iter_mut().find(|(id, _)| *id == style) {
+                *old = pattern;
+            } else {
+                rx.styles.push((style, pattern));
+            }
+        });
+    }
+}
+
+extern "C" fn hook_fixangle(_name: *const u8, _len: usize, data: *const u8, len: usize) {
+    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+    if let Ok(view) = decode::<V>(bytes) {
+        rx_apply(|rx| rx.fixangle = Some(view));
+    }
+}
+
+/// Register the game user messages and install the client hooks. The parent
+/// calls this at `client_init`; the hooks feed [`Client::exchange`].
+pub fn init_client(api: &'static EngineApi) -> Result<(), String> {
+    register_user_messages(api)?;
+    api.net.um_hook(UM_PLAYER_STATE, hook_player_state)?;
+    api.net.um_hook(UM_PLAYER_HUD, hook_player_hud)?;
+    api.net.um_hook(UM_SOUND, hook_sound)?;
+    api.net.um_hook(UM_EFFECT, hook_effect)?;
+    api.net.um_hook(UM_CENTERPRINT, hook_centerprint)?;
+    api.net.um_hook(UM_CHANGELEVEL, hook_changelevel)?;
+    api.net.um_hook(UM_LIGHTSTYLE, hook_lightstyle)?;
+    api.net.um_hook(UM_FIXANGLE, hook_fixangle)?;
+    Ok(())
+}
+
+/// Drop all received client state on a scene flush, so a level change never
+/// leaks old-map messages into the new scene.
+pub fn clear_client() {
+    *RX.lock().unwrap() = None;
 }
 
 /// One-shot input latched across `cl_cmdrate` throttling: a press that falls
@@ -325,7 +560,8 @@ impl Latch {
 }
 
 /// Client side: sends native UserCmd input each frame and drains the server's
-/// authoritative `Frame`.
+/// user messages (accumulated by the [`init_client`] hooks) into a
+/// [`PlayerState`].
 pub struct Client {
     api: &'static EngineApi,
     latch: Latch,
@@ -342,9 +578,10 @@ impl Client {
     }
 
     /// Nonblocking: sends `cmd` (native UserCmd; attack/jump/impulse latched
-    /// across throttling) and returns the most recent authoritative `Frame`
-    /// the server has produced, or `Ok(None)` when none is ready this pump.
-    pub fn exchange(&mut self, cmd: &Cmd) -> Result<Option<Frame>, String> {
+    /// across throttling) and returns the latest authoritative
+    /// [`PlayerState`] plus any one-shot events that arrived since the last
+    /// call, or `Ok(None)` when nothing arrived this pump.
+    pub fn exchange(&mut self, cmd: &Cmd) -> Result<Option<PlayerState>, String> {
         let send = self.latch.fold(cmd);
         let sent = match self.api.net.send_usercmd(&pack_cmd(&send)) {
             Ok(UsercmdSend::Sent) => true,
@@ -352,21 +589,48 @@ impl Client {
             Err(e) => return Err(e.to_string()),
         };
         self.latch.settle(sent);
-        let mut latest = None;
-        while let Some((_, _, bytes)) = self.api.net.blob_take() {
-            let frame = decode::<Frame>(&bytes)?;
-            match &mut latest {
-                Some(prev) => coalesce(prev, frame),
-                None => latest = Some(frame),
-            }
+
+        let mut guard = RX.lock().unwrap();
+        let Some(rx) = guard.as_mut() else {
+            return Ok(None);
+        };
+        if !rx.dirty {
+            return Ok(None);
         }
-        Ok(latest)
+        rx.dirty = false;
+        let hud = rx.hud.clone();
+        let pred = rx.pred;
+        Ok(Some(PlayerState {
+            map: hud.map,
+            health: hud.health,
+            armor: hud.armor,
+            ammo: hud.ammo,
+            items: hud.items,
+            weapon: hud.weapon,
+            weapon_model: hud.weapon_model,
+            weapon_frame: hud.weapon_frame,
+            kills: hud.kills,
+            total: hud.total,
+            secrets: hud.secrets,
+            intermission: hud.intermission,
+            eye: pred.eye,
+            angles: pred.angles,
+            velocity: pred.velocity,
+            grounded: pred.grounded,
+            ack: pred.ack,
+            forced_view: rx.fixangle.take(),
+            sounds: std::mem::take(&mut rx.sounds),
+            effects: std::mem::take(&mut rx.effects),
+            message: rx.message.clone(),
+            changelevel: rx.changelevel.take().unwrap_or_default(),
+            styles: rx.styles.clone(),
+        }))
     }
 
     /// Sequence the engine actually assigned to the last cmd it delivered
     /// (the engine only assigns a sequence on a real send, so throttled
     /// frames do not advance it): `0` before anything was sent. The server
-    /// echoes the applied sequence back in [`Frame::ack`].
+    /// echoes the applied sequence back in [`PlayerState::ack`].
     pub fn sequence(&self) -> u32 {
         self.api.net.usercmd_outgoing().wrapping_sub(1)
     }
@@ -416,22 +680,61 @@ mod tests {
     }
 
     #[test]
-    fn bincode_frame_roundtrip() {
-        let frame = Frame {
+    fn registry_has_no_duplicate_names() {
+        // Duplicate names would silently reuse ids and desync the two sides'
+        // intended payloads for a given id.
+        let mut names: Vec<&str> = MESSAGES.iter().map(|(n, _)| *n).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), MESSAGES.len());
+    }
+
+    #[test]
+    fn hud_and_pred_roundtrip() {
+        let state = PlayerState {
             map: "start".to_string(),
             health: 100.0,
+            weapon_model: "progs/garg.mdl".to_string(),
             styles: vec![(1, "mmmm".to_string())],
-            entities: vec![Actor {
-                id: 1,
-                model: "progs/garg.mdl".to_string(),
-                ..Actor::default()
-            }],
-            ..Frame::default()
+            ..PlayerState::default()
         };
-        let back: Frame = decode(&encode(&frame).unwrap()).unwrap();
-        assert_eq!(back.map, "start");
-        assert_eq!(back.styles, vec![(1, "mmmm".to_string())]);
-        assert_eq!(back.entities[0].model, "progs/garg.mdl");
+        let hud: HudWire = decode(&encode(&state.hud()).unwrap()).unwrap();
+        assert_eq!(hud, state.hud());
+        assert_eq!(hud.map, "start");
+        let bytes = encode(&state.pred()).unwrap();
+        assert_eq!(bytes.len(), MESSAGES[0].1 as usize);
+        let pred: PredWire = decode(&bytes).unwrap();
+        assert_eq!(pred, state.pred());
+    }
+
+    #[test]
+    fn string_messages_roundtrip_and_bound() {
+        let mut buf = Vec::new();
+        encode_str(&mut buf, "hello");
+        assert_eq!(decode_str(&buf).unwrap(), "hello");
+        assert_eq!(buf.len(), 2 + 5);
+
+        // A 300-char multibyte string truncates inside the 255-byte bound at
+        // a char boundary and still decodes.
+        let long = "é".repeat(200);
+        let mut buf = Vec::new();
+        encode_str(&mut buf, &long);
+        assert!(buf.len() <= 2 + 255);
+        let back = decode_str(&buf).unwrap();
+        assert!(back.chars().all(|c| c == 'é'));
+        assert!(!back.is_empty());
+
+        assert!(decode_str(&[0, 9, b'a']).is_err());
+    }
+
+    #[test]
+    fn lightstyle_layout_roundtrip() {
+        // The server's writer and the client's decoder must agree on layout.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        encode_str(&mut bytes, "mmnmmomm");
+        assert_eq!(&bytes[..4], &3u32.to_le_bytes());
+        assert_eq!(decode_str(&bytes[4..]).unwrap(), "mmnmmomm");
     }
 
     #[test]
@@ -465,56 +768,5 @@ mod tests {
         assert_eq!(latch.fold(&Cmd::default()).impulse, 7);
         latch.settle(true);
         assert_eq!(latch.fold(&Cmd::default()).impulse, 0);
-    }
-
-    #[test]
-    fn coalesce_supersedes_state_but_keeps_one_shots() {
-        let a = Frame {
-            map: "a".to_string(),
-            health: 50.0,
-            message: "old".to_string(),
-            forced_view: Some([0., 180., 0.]),
-            sounds: vec![Sound::default()],
-            ..Frame::default()
-        };
-        let b = Frame {
-            map: "b".to_string(),
-            health: 75.0,
-            changelevel: "b".to_string(),
-            sounds: vec![Sound::default(), Sound::default()],
-            effects: vec![Effect::default()],
-            ack: 9,
-            velocity: [1.0, 2.0, 3.0],
-            grounded: true,
-            ..Frame::default()
-        };
-        let mut dst = a;
-        coalesce(&mut dst, b);
-        // Newest state wins, and the new level change landed.
-        assert_eq!(dst.map, "b");
-        assert_eq!(dst.health, 75.0);
-        assert_eq!(dst.changelevel, "b");
-        assert_eq!(dst.ack, 9);
-        assert_eq!(dst.velocity, [1.0, 2.0, 3.0]);
-        assert!(dst.grounded);
-        // One-shot events from both frames are retained (none dropped).
-        assert_eq!(dst.sounds.len(), 3);
-        assert_eq!(dst.effects.len(), 1);
-        // A still-pending message survives a tick that ships no new one.
-        assert_eq!(dst.message, "old");
-        assert_eq!(dst.forced_view, Some([0., 180., 0.]));
-    }
-
-    #[test]
-    fn frame_ceiling_is_enforced() {
-        // A frame whose packed size exceeds the engine blob ceiling must be
-        // rejected by `Server::send` (guard only; no live api needed). bincode
-        // adds a length word, so a payload one byte over already overflows.
-        let huge = Frame {
-            message: "x".repeat(MAX_BLOB_BYTES + 1),
-            ..Frame::default()
-        };
-        let bytes = encode(&huge).unwrap();
-        assert!(bytes.len() > MAX_BLOB_BYTES);
     }
 }

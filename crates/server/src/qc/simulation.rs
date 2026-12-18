@@ -1,7 +1,7 @@
 //! Runtime lifecycle: level spawn (world first, BSP keys converted through the
 //! progs field types), player connect (`ClientConnect` + `PutClientInServer`),
 //! the authoritative per-tick step (`StartFrame`, `PlayerPreThink`/`PostThink`,
-//! delayed thinks, physics) and the resulting [`Frame`].
+//! delayed thinks, physics) and the resulting [`PlayerState`].
 //!
 //! The flow mirrors vanilla WinQuake: `SV_SpawnServer` (skill-filtered
 //! `ED_LoadFromFile`, time starts at 1.0, two settle frames), `Host_Spawn_f`
@@ -14,7 +14,7 @@ use std::num::NonZeroU64;
 
 use glam::Vec3;
 use qcvm::{Function, FunctionIndex, QcString, Value, VmScalarType, VmType};
-use quake_common::game::{Actor, Cmd, Frame};
+use quake_common::game::{Cmd, PlayerState};
 
 use super::{Host, Runtime};
 
@@ -47,7 +47,8 @@ impl Runtime {
         let continuing = self.transition == name;
         if !self.map_name.is_empty() {
             let flags = global_float(&self.host, "serverflags");
-            self.host = Host::new(&self.vm)?;
+            self.host = Host::with_api(&self.vm, self.api)?;
+            self.mirrors.clear();
             if continuing {
                 self.host.put("serverflags", Value::Float(flags));
             }
@@ -121,7 +122,7 @@ impl Runtime {
     /// Steps the simulation by `dt` seconds with the player's `cmd` and returns
     /// the authoritative frame. While `cmd.paused`, time stands still but the
     /// frame still updates (the client keeps rendering).
-    pub(crate) fn tick(&mut self, cmd: &Cmd, dt: f32) -> anyhow::Result<Frame> {
+    pub(crate) fn tick(&mut self, cmd: &Cmd, dt: f32) -> anyhow::Result<PlayerState> {
         if !cmd.paused {
             self.frame(dt, Some(cmd))?;
             if self.player_spawned && self.host.f(PLAYER, "deadflag") >= DEAD_DEAD {
@@ -133,7 +134,7 @@ impl Runtime {
                 }
             }
         }
-        self.build_frame()
+        self.player_state()
     }
 
     /// Runs a progs function by name with `self`/`other` set (entity 0 is the
@@ -411,7 +412,7 @@ impl Runtime {
         self.host.changelevel = name;
     }
 
-    fn build_frame(&mut self) -> anyhow::Result<Frame> {
+    fn player_state(&mut self) -> anyhow::Result<PlayerState> {
         // A level change was requested this tick (QC `changelevel` builtin):
         // snapshot the player's parms first, like `SV_SaveSpawnparms`.
         if !self.host.changelevel.is_empty() {
@@ -421,9 +422,9 @@ impl Runtime {
             self.read_parms();
         }
 
-        let mut frame = Frame {
+        let mut frame = PlayerState {
             map: self.map_name.clone(),
-            ..Frame::default()
+            ..PlayerState::default()
         };
 
         let eye = self.host.v(PLAYER, "origin") + self.host.v(PLAYER, "view_ofs");
@@ -443,25 +444,6 @@ impl Runtime {
         frame.weapon = self.host.f(PLAYER, "weapon") as u32;
         frame.weapon_model = self.host.s(PLAYER, "weaponmodel");
         frame.weapon_frame = self.host.f(PLAYER, "weaponframe") as usize;
-
-        for id in 1..self.host.len() {
-            if !self.host.alive(id) {
-                continue;
-            }
-            let model = self.host.s(id, "model");
-            if model.is_empty() {
-                continue;
-            }
-            frame.entities.push(Actor {
-                id,
-                model,
-                origin: self.host.v(id, "origin").to_array(),
-                angles: self.host.v(id, "angles").to_array(),
-                frame: self.host.f(id, "frame") as usize,
-                skin: self.host.f(id, "skin") as usize,
-                effects: self.host.f(id, "effects") as u32,
-            });
-        }
 
         frame.sounds = std::mem::take(&mut self.host.sounds);
         frame.effects = std::mem::take(&mut self.host.effects);
@@ -593,7 +575,7 @@ mod tests {
                 .unwrap();
             rt.host.set(PLAYER, "ammo_shells", Value::Float(37.));
             rt.callback("touch", exit, PLAYER).unwrap();
-            let mut frame = rt.build_frame().unwrap();
+            let mut frame = rt.player_state().unwrap();
             let mut saw_stats = false;
             for _ in 0..100 {
                 if !frame.changelevel.is_empty() {
@@ -617,7 +599,7 @@ mod tests {
             )
             .unwrap();
             rt.start(map, next, 0.).unwrap();
-            assert!(!rt.build_frame().unwrap().intermission);
+            assert!(!rt.player_state().unwrap().intermission);
             if next == "e1m2" {
                 assert!(saw_stats);
                 assert_eq!(rt.host.f(PLAYER, "ammo_shells"), 37.);
@@ -638,7 +620,7 @@ mod tests {
         };
         rt.host.set_message("first".into()).unwrap();
         settle(&mut rt, 10);
-        assert_eq!(rt.build_frame().unwrap().message, "first");
+        assert_eq!(rt.player_state().unwrap().message, "first");
         rt.host.set_message("second".into()).unwrap();
         settle(&mut rt, 12);
         let paused = Cmd {
@@ -647,7 +629,7 @@ mod tests {
         };
         assert_eq!(rt.tick(&paused, 3.).unwrap().message, "second");
         settle(&mut rt, 9);
-        assert!(rt.build_frame().unwrap().message.is_empty());
+        assert!(rt.player_state().unwrap().message.is_empty());
     }
 
     #[test]
@@ -730,11 +712,9 @@ mod tests {
         }
     }
 
-    fn actors(frame: &Frame) -> usize {
-        frame
-            .entities
-            .iter()
-            .filter(|a| a.model.starts_with("progs/") && a.model != "progs/player.mdl")
+    fn actors(rt: &Runtime) -> usize {
+        (2..rt.host.len())
+            .filter(|&id| rt.host.alive(id) && rt.host.s(id, "model").starts_with("progs/"))
             .count()
     }
 
@@ -752,7 +732,7 @@ mod tests {
         let f = rt.tick(&Cmd::default(), 0.1).expect("tick");
         assert_eq!(f.health, 100.0, "fresh spawn health");
         assert!(f.ammo > 0.0, "starting ammo: {}", f.ammo);
-        assert!(actors(&f) >= 1, "map actors spawned: {}", actors(&f));
+        assert!(actors(&rt) >= 1, "map actors spawned: {}", actors(&rt));
 
         // Walk + jump a short while (toward the spawn room interior's open
         // space), then confirm the player actually moved.
@@ -795,7 +775,7 @@ mod tests {
             rt.tick(&Cmd::default(), 0.1).expect("idle tick");
         }
         let f = rt.tick(&Cmd::default(), 0.1).expect("final tick");
-        assert!(!f.entities.is_empty(), "world intact after 5s advance");
+        assert!(actors(&rt) > 0, "world intact after 5s advance");
         assert_eq!(f.total, rt_host_total(&rt), "monster totals stable");
     }
 
@@ -812,14 +792,14 @@ mod tests {
 
         let f = rt.tick(&Cmd::default(), 0.1).expect("tick");
         assert_eq!(f.health, 100.0, "fresh spawn health");
-        assert!(actors(&f) >= 3, "e1m1 spawns monsters: {}", actors(&f));
+        assert!(actors(&rt) >= 3, "e1m1 spawns monsters: {}", actors(&rt));
         assert!(f.total >= 10, "e1m1 monster tally: {}", f.total);
 
         for _ in 0..100 {
             rt.tick(&Cmd::default(), 0.1).expect("advance tick");
         }
         let f = rt.tick(&Cmd::default(), 0.1).expect("final tick");
-        assert!(!f.entities.is_empty(), "world intact after 10s advance");
+        assert!(actors(&rt) > 0, "world intact after 10s advance");
         assert!(f.kills >= 0 && f.secrets >= 0, "stats sane: {f:?}");
     }
 
@@ -851,10 +831,10 @@ mod tests {
         settle(&mut rt, 45); // ~4.5s more: anim + grace + respawn complete
         let f = rt.tick(&Cmd::default(), 0.1).expect("final tick");
         assert_eq!(f.health, 100.0, "respawned with full health");
-        assert!(f.entities.iter().any(|a| a.model == "progs/player.mdl"));
+        assert_eq!(rt.host.s(PLAYER, "model"), "progs/player.mdl");
     }
 
-    /// The host globals behind `Frame.total` (defensive mirror of the QC state
+    /// The host globals behind `PlayerState.total` (defensive mirror of the QC state
     /// used by the frame builder).
     fn rt_host_total(rt: &Runtime) -> i32 {
         global_float(&rt.host, "total_monsters") as i32

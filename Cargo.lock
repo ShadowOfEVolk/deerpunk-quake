@@ -1708,7 +1708,10 @@ dependencies = [
  "deerpunk-engine-common",
  "deerpunk-sdk-common",
  "glam 0.33.12",
+ "inventory",
+ "log",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1716,12 +1719,16 @@ name = "quake-server"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "ciborium",
+ "deerpunk-engine-common",
  "deerpunk-sdk-common",
  "glam 0.33.12",
+ "inventory",
  "log",
  "qcvm",
  "qcvm-defs-quake1",
  "quake-common",
+ "serde_json",
 ]
 
 [[package]]

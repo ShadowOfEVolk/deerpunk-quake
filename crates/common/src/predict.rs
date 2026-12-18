@@ -1,10 +1,11 @@
 //! Bounded local input prediction with ack-based reconciliation.
 //!
 //! Every client frame the client calls [`Prediction::update`] with the latest
-//! authoritative [`Frame`] and the `Cmd` it is sending (plus the client's own
-//! command sequence, the value the server echoes back as `Frame::ack`). The
+//! authoritative [`PlayerState`] and the `Cmd` it is sending (plus the
+//! client's own command sequence, the value the server echoes back as
+//! `PlayerState::ack`). The
 //! predictor keeps the commands the server has not acknowledged yet
-//! (`seq > frame.ack`) in a bounded buffer, re-derives the predicted state
+//! (`seq > state.ack`) in a bounded buffer, re-derives the predicted state
 //! from the last authoritative snapshot plus that tail, and returns the
 //! predicted eye position — so input responds with zero round trip.
 //!
@@ -26,7 +27,7 @@ use std::collections::VecDeque;
 use glam::Vec3;
 
 use crate::bsp::{ClipNode, Map, Plane, CONTENTS_SOLID};
-use crate::game::{Cmd, Frame};
+use crate::game::{Cmd, PlayerState};
 
 // ---------------------------------------------------------------------------
 // shared BSP swept-box collision (world)
@@ -486,7 +487,14 @@ pub struct Prediction {
 }
 
 impl Prediction {
-    pub fn update(&mut self, map: &Map, frame: &Frame, cmd: &Cmd, seq: u32, dt: f32) -> [f32; 3] {
+    pub fn update(
+        &mut self,
+        map: &Map,
+        state: &PlayerState,
+        cmd: &Cmd,
+        seq: u32,
+        dt: f32,
+    ) -> [f32; 3] {
         // Throttled render frames belong to the next outgoing command.
         let target = if seq == self.last_sent {
             seq.wrapping_add(1)
@@ -494,23 +502,23 @@ impl Prediction {
             seq
         };
         self.last_sent = seq;
-        if cmd.paused || frame.health <= 0.0 || frame.intermission {
+        if cmd.paused || state.health <= 0.0 || state.intermission {
             self.pending.clear();
             self.last_origin = None;
             self.correction = Vec3::ZERO;
-            return frame.eye;
+            return state.eye;
         }
         while self
             .pending
             .front()
-            .is_some_and(|(s, _, _)| !ack_after(*s, frame.ack))
+            .is_some_and(|(s, _, _)| !ack_after(*s, state.ack))
         {
             self.pending.pop_front();
         }
         let offset = Vec3::Z * VIEW_OFS;
-        let mut origin = Vec3::from(frame.eye) - offset;
-        let mut velocity = Vec3::from(frame.velocity);
-        let mut grounded = frame.grounded;
+        let mut origin = Vec3::from(state.eye) - offset;
+        let mut velocity = Vec3::from(state.velocity);
+        let mut grounded = state.grounded;
         for (_, input, elapsed) in &self.pending {
             step_player(
                 map,
@@ -531,7 +539,7 @@ impl Prediction {
                 Vec3::ZERO
             };
         }
-        if dt > 0.0 && ack_after(target, frame.ack) {
+        if dt > 0.0 && ack_after(target, state.ack) {
             if self.pending.len() == MAX_PENDING {
                 self.pending.pop_front();
             }
@@ -894,17 +902,17 @@ mod tests {
         }
     }
 
-    /// Standing authoritative frame at `feet` with the given `ack`
+    /// Standing authoritative state at `feet` with the given `ack`
     /// (eye = feet + 22, grounded, no velocity).
-    fn standing(map: &str, feet: [f32; 3], ack: u32) -> Frame {
-        Frame {
+    fn standing(map: &str, feet: [f32; 3], ack: u32) -> PlayerState {
+        PlayerState {
             map: map.to_string(),
             health: 100.0,
             eye: [feet[0], feet[1], feet[2] + VIEW_OFS],
             velocity: [0.0; 3],
             grounded: true,
             ack,
-            ..Frame::default()
+            ..PlayerState::default()
         }
     }
 
@@ -912,26 +920,26 @@ mod tests {
     fn responds_before_send_and_reconciles_without_double_movement() {
         let map = room_map();
         let mut p = Prediction::default();
-        let mut frame = standing("test", [256., 256., 24.], 0);
+        let mut state = standing("test", [256., 256., 24.], 0);
         let cmd = walk(1., false);
-        let first = p.update(&map, &frame, &cmd, 0, 0.016);
-        assert!(first[0] > frame.eye[0]);
-        let sent = p.update(&map, &frame, &cmd, 1, 0.01);
+        let first = p.update(&map, &state, &cmd, 0, 0.016);
+        assert!(first[0] > state.eye[0]);
+        let sent = p.update(&map, &state, &cmd, 1, 0.01);
         assert!(sent[0] > first[0]);
-        assert_eq!(sent, p.update(&map, &frame, &cmd, 1, 0.0));
-        frame.ack = 1;
-        frame.eye[0] = 260.;
-        assert_eq!(p.update(&map, &frame, &cmd, 1, 0.), frame.eye);
+        assert_eq!(sent, p.update(&map, &state, &cmd, 1, 0.0));
+        state.ack = 1;
+        state.eye[0] = 260.;
+        assert_eq!(p.update(&map, &state, &cmd, 1, 0.), state.eye);
     }
 
     #[test]
     fn wall_contact_does_not_raise_the_camera() {
         let map = room_map();
         let mut p = Prediction::default();
-        let frame = standing("test", [495., 128., 24.], 0);
-        let eye = p.update(&map, &frame, &walk(1., false), 1, 0.05);
+        let state = standing("test", [495., 128., 24.], 0);
+        let eye = p.update(&map, &state, &walk(1., false), 1, 0.05);
         assert!(
-            eye[0] <= 496. && (eye[2] - frame.eye[2]).abs() < 0.1,
+            eye[0] <= 496. && (eye[2] - state.eye[2]).abs() < 0.1,
             "{eye:?}"
         );
     }
@@ -940,26 +948,26 @@ mod tests {
     fn small_correction_decays_but_teleport_snaps() {
         let map = room_map();
         let mut p = Prediction::default();
-        let mut frame = standing("test", [128., 128., 24.], 0);
+        let mut state = standing("test", [128., 128., 24.], 0);
         let idle = Cmd::default();
-        p.update(&map, &frame, &idle, 1, 0.016);
-        frame.eye[0] += 5.;
-        frame.ack = 1;
-        let corrected = p.update(&map, &frame, &idle, 2, 0.016);
+        p.update(&map, &state, &idle, 1, 0.016);
+        state.eye[0] += 5.;
+        state.ack = 1;
+        let corrected = p.update(&map, &state, &idle, 2, 0.016);
         assert!(corrected[0] > 128. && corrected[0] < 133.);
-        assert!(p.update(&map, &frame, &idle, 3, 0.016)[0] > corrected[0]);
-        frame.eye[0] = 400.;
-        assert_eq!(p.update(&map, &frame, &idle, 4, 0.016)[0], 400.);
+        assert!(p.update(&map, &state, &idle, 3, 0.016)[0] > corrected[0]);
+        state.eye[0] = 400.;
+        assert_eq!(p.update(&map, &state, &idle, 4, 0.016)[0], 400.);
     }
 
     #[test]
     fn falls_to_floor_without_crossing_it() {
         let map = room_map();
         let mut p = Prediction::default();
-        let frame = standing("test", [256., 256., 100.], 0);
-        let mut eye = frame.eye;
+        let state = standing("test", [256., 256., 100.], 0);
+        let mut eye = state.eye;
         for seq in 1..=12 {
-            eye = p.update(&map, &frame, &Cmd::default(), seq, 0.05);
+            eye = p.update(&map, &state, &Cmd::default(), seq, 0.05);
         }
         assert!((eye[2] - 46.).abs() < 0.1, "{eye:?}");
     }

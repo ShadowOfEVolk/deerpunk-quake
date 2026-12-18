@@ -15,7 +15,7 @@ mod hud;
 
 use deerpunk_engine_api::input::{KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_UP};
 use deerpunk_engine_sdk::EngineApi;
-use quake_common::game::{Cmd, Frame};
+use quake_common::game::{Cmd, PlayerState};
 use quake_common::Vfs;
 
 use self::canvas::Canvas;
@@ -59,7 +59,7 @@ impl Overlay {
     pub fn update(
         &mut self,
         api: &EngineApi,
-        frame: &Frame,
+        state: &PlayerState,
         cmd: &mut Cmd,
         vfs: &Vfs,
         dt: f32,
@@ -88,18 +88,18 @@ impl Overlay {
         ];
 
         let action = self.hud.input(cmd.paused, keys);
-        self.hud.draw(frame, cmd.paused, dt, assets, &mut self.page);
+        self.hud.draw(state, cmd.paused, dt, assets, &mut self.page);
 
         match &mut self.canvas {
             Some(c) => {
-                if let Err(e) = c.update(api, frame.eye, &self.page) {
+                if let Err(e) = c.update(api, state.eye, &self.page) {
                     log::warn!("[quake-cl] hud canvas update: {e}");
                 }
             }
             slot => match Canvas::new(api, &self.page) {
                 Ok(mut c) => {
                     // Upload once more so the first presented frame is current.
-                    if let Err(e) = c.update(api, frame.eye, &self.page) {
+                    if let Err(e) = c.update(api, state.eye, &self.page) {
                         log::warn!("[quake-cl] hud canvas update: {e}");
                     }
                     *slot = Some(c);

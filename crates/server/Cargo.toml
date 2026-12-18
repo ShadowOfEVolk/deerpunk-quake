@@ -8,10 +8,14 @@ name = "quake_server"
 crate-type = ["cdylib"]
 
 [dependencies]
+ciborium = "0.2"
+serde_json = "1"
 anyhow = "1"
 quake-common = { path = "../common" }
 deerpunk-sdk-common = { path = "../../../deerpunk/crates/sdk-common" }
+deerpunk-engine-common = { path = "../../../deerpunk/crates/engine-common" }
 qcvm = "0.7"
 glam = "0.33"
 qcvm-defs-quake1 = "0.7"
 log = "0.4"
+inventory = "0.3"
