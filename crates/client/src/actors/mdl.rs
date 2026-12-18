@@ -13,6 +13,9 @@
 /// `IDPO` little-endian.
 const IDPO: i32 = 0x4f50_4449;
 
+/// Byte stride of [`Mdl::vertex_bytes`] corner records.
+pub const VERTEX_STRIDE: usize = 48;
+
 /// Header is 84 bytes; offsets verified against real `id1` files.
 const NUMVERTS: usize = 60;
 const NUMTRIS: usize = 64;
@@ -50,14 +53,18 @@ pub struct Mdl {
     pub skin_rgba: Vec<Vec<u8>>,
     /// Top-level skins selecting skin frames.
     pub skins: Vec<Skin>,
-    /// Per triangle, the 3 corner-vertex indices in render order
-    /// (CCW-from-outside, reversed from the file's CW winding; for expansion).
-    pub tris: Vec<[u32; 3]>,
-    /// Per triangle corner, per pose: XYZ position, `3*tris.len()` per pose,
-    /// in the same render order as [`Mdl::tris`].
-    pub poses: Vec<Vec<[f32; 3]>>,
-    /// Per triangle-corner UV (seam applied), parallel to [`Mdl::poses`] order.
-    pub corner_uv: Vec<[f32; 2]>,
+    /// Number of original (pre-expansion) vertices; VAT width.
+    pub numverts: usize,
+    /// Pose data as a raw RGBA8 texture: one texel per original vertex
+    /// (xyz = raw packed bytes, alpha 255), width [`Mdl::numverts`],
+    /// height = pose count. Positions are recovered as
+    /// `texel * header scale + header origin`.
+    pub vat: Vec<u8>,
+    /// Static interleaved corner stream, stride 48: position f32×3 (header
+    /// scale), normal f32×3 (header translate/origin), uv f32×2 (seam UV),
+    /// location-3 ext_float4_0 = the triangle's original vertex indices in
+    /// CCW cyclic order starting with this corner (4th f32 zero-padded).
+    pub vertex_bytes: Vec<u8>,
     pub frames: Vec<Frame>,
     pub bounds: ([f32; 3], [f32; 3]),
 }
@@ -193,6 +200,8 @@ pub fn parse(buf: &[u8], name: &str, palette: &[u8]) -> Result<Mdl, String> {
     }
 
     // --- triangles (UVs are per-corner: seam rule uses the whole facing) ---
+    // Render order is CCW-from-outside: emit corners a, c, b to flip the
+    // file's CW winding.
     let mut tris: Vec<[u32; 3]> = Vec::with_capacity(numtris);
     let mut corner_uv: Vec<[f32; 2]> = Vec::with_capacity(numtris * 3);
     for _ in 0..numtris {
@@ -230,7 +239,8 @@ pub fn parse(buf: &[u8], name: &str, palette: &[u8]) -> Result<Mdl, String> {
 
     // --- frames (single or pose-group) ---
     let mut frames: Vec<Frame> = Vec::with_capacity(numframes);
-    // Per original vertex, raw byte positions per pose (numverts each).
+    // Per original vertex, raw byte positions per pose (numverts each);
+    // stored as a VAT texture (RGBA8, one texel per vertex per pose).
     let mut pose_bytes: Vec<Vec<[u8; 3]>> = Vec::new();
     for _ in 0..numframes {
         let t = type_of(&mut r)?;
@@ -270,38 +280,58 @@ pub fn parse(buf: &[u8], name: &str, palette: &[u8]) -> Result<Mdl, String> {
             return Err(format!("{name}: bad frame type {t}"));
         }
     }
-
-    // --- geometry: corner positions + flat normals per pose ---
-    let mut poses: Vec<Vec<[f32; 3]>> = Vec::with_capacity(pose_bytes.len());
-    for bytes in &pose_bytes {
-        // Original-vertex positions.
-        let vert: Vec<[f32; 3]> = (0..numverts)
-            .map(|i| {
-                let b = bytes[i];
-                [
-                    b[0] as f32 * scale[0] + origin[0],
-                    b[1] as f32 * scale[1] + origin[1],
-                    b[2] as f32 * scale[2] + origin[2],
-                ]
-            })
-            .collect();
-        let mut p = Vec::with_capacity(numtris * 3);
-        for tri in &tris {
-            for &vi in tri.iter() {
-                p.push(vert[vi as usize]);
-            }
-        }
-        poses.push(p);
+    // VAT height limit (sane texture size).
+    if pose_bytes.len() > 1024 {
+        return Err(format!("{name}: too many poses ({})", pose_bytes.len()));
     }
 
-    // Model-space AABB over the first pose.
-    let first = &poses[0];
+    // --- VAT: raw RGBA8 texel per original vertex per pose ---
+    let mut vat: Vec<u8> = Vec::with_capacity(pose_bytes.len() * numverts * 4);
+    for bytes in &pose_bytes {
+        for b in bytes {
+            vat.extend_from_slice(&[b[0], b[1], b[2], 255]);
+        }
+    }
+
+    // Model-space AABB over ALL poses.
     let mut mn = [f32::INFINITY; 3];
     let mut mx = [f32::NEG_INFINITY; 3];
-    for &v in first {
-        for i in 0..3 {
-            mn[i] = mn[i].min(v[i]);
-            mx[i] = mx[i].max(v[i]);
+    for bytes in &pose_bytes {
+        for b in bytes {
+            let v = [
+                b[0] as f32 * scale[0] + origin[0],
+                b[1] as f32 * scale[1] + origin[1],
+                b[2] as f32 * scale[2] + origin[2],
+            ];
+            for i in 0..3 {
+                mn[i] = mn[i].min(v[i]);
+                mx[i] = mx[i].max(v[i]);
+            }
+        }
+    }
+
+    // --- static corner stream: stride 48 ---
+    // position = header scale, normal = header translate (the shader animates
+    // by fetching `vat_texel * scale + translate` via the VAT texel indices),
+    // uv = seam UV, location 3 = this triangle's original vertex indices in
+    // CCW cyclic order starting with this corner (float4, zero-padded).
+    let mut vertex_bytes: Vec<u8> = Vec::with_capacity(tris.len() * 3 * 48);
+    for (ti, tri) in tris.iter().enumerate() {
+        for (k, uv) in corner_uv[ti * 3..ti * 3 + 3].iter().enumerate() {
+            for v in scale {
+                vertex_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in origin {
+                vertex_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in uv {
+                vertex_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            // CCW cyclic order starting with this corner, as f32×4 + 0 padding.
+            for j in 0..3 {
+                vertex_bytes.extend_from_slice(&((tri[(k + j) % 3]) as f32).to_le_bytes());
+            }
+            vertex_bytes.extend_from_slice(&0.0f32.to_le_bytes());
         }
     }
 
@@ -311,9 +341,9 @@ pub fn parse(buf: &[u8], name: &str, palette: &[u8]) -> Result<Mdl, String> {
         skinheight,
         skin_rgba,
         skins,
-        tris,
-        poses,
-        corner_uv,
+        numverts,
+        vat,
+        vertex_bytes,
         frames,
         bounds: (mn, mx),
     })
@@ -329,14 +359,6 @@ fn read_pose(r: &mut Reader, numverts: usize) -> Result<Vec<[u8; 3]>, String> {
     Ok(out)
 }
 
-fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
 /// Convert palette indices to RGBA32 (alpha 255). `palette` is the packed
 /// `[r,g,b,a,…]` array from [`crate::actors::palette`].
 fn rgb_from_indices(data: &[u8], palette: &[u8], n: usize) -> Vec<u8> {
@@ -345,41 +367,6 @@ fn rgb_from_indices(data: &[u8], palette: &[u8], n: usize) -> Vec<u8> {
         out[i * 4..i * 4 + 4].copy_from_slice(&palette[idx as usize * 4..idx as usize * 4 + 4]);
     }
     out
-}
-
-/// Interleaved vertex stream for one pose: stride 32 (`position f32×3 +
-/// normal f32×3 + uv f32×2`). Corners are in render order (CCW-from-outside,
-/// see [`Mdl::tris`]), so the flat normals computed here face outward.
-pub fn pose_vertex_bytes(mdl: &Mdl, pose: usize) -> Vec<u8> {
-    let pos = &mdl.poses[pose];
-    let mut out = Vec::with_capacity(pos.len() * 32);
-    // Recompute normals per pose (flat per triangle).
-    for (i, &p) in pos.iter().enumerate() {
-        let tri = i / 3;
-        let k = tri * 3;
-        let a = pos[k];
-        let b_ = pos[k + 1];
-        let c = pos[k + 2];
-        let n = normalize_(cross(
-            [b_[0] - a[0], b_[1] - a[1], b_[2] - a[2]],
-            [c[0] - a[0], c[1] - a[1], c[2] - a[2]],
-        ));
-        for v in p {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        for v in n {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        for v in mdl.corner_uv[i] {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-    out
-}
-
-fn normalize_(v: [f32; 3]) -> [f32; 3] {
-    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
-    [v[0] / l, v[1] / l, v[2] / l]
 }
 
 #[cfg(test)]
@@ -459,15 +446,20 @@ mod tests {
     fn pose_mesh_is_ccw_outward_matching_engine() {
         let pal = palette_rgba(&[]);
         let mdl = super::parse(&build_cw_triangle_mdl(), "tri.mdl", &pal).unwrap();
-        assert_eq!(mdl.tris.len(), 1);
+        assert_eq!(mdl.numverts, 3);
+        assert_eq!(mdl.vertex_bytes.len(), 3 * VERTEX_STRIDE);
 
-        // Render-order corner indices: last two file corners swapped.
-        assert_eq!(mdl.tris[0], [0, 2, 1]);
+        // VAT: width 3, height 1, alpha 255, raw pose bytes in xyz.
+        assert_eq!(mdl.numverts, 3);
+        assert_eq!(mdl.vat.len(), 3 * 4);
+        assert_eq!(&mdl.vat[0..3], &[0, 0, 0]);
+        assert_eq!(mdl.vat[3], 255);
+        assert_eq!(&mdl.vat[4..7], &[2, 1, 0]);
+        assert_eq!(&mdl.vat[8..11], &[1, 0, 0]);
 
-        let vb = super::pose_vertex_bytes(&mdl, 0);
-        assert_eq!(vb.len(), 3 * 32, "3 corners × 32-byte stride");
+        let vb = &mdl.vertex_bytes;
         let corner = |i: usize| -> [f32; 3] {
-            let o = i * 32;
+            let o = i * VERTEX_STRIDE;
             [
                 f32::from_le_bytes(vb[o..o + 4].try_into().unwrap()),
                 f32::from_le_bytes(vb[o + 4..o + 8].try_into().unwrap()),
@@ -475,7 +467,7 @@ mod tests {
             ]
         };
         let normal = |i: usize| -> [f32; 3] {
-            let o = i * 32 + 12;
+            let o = i * VERTEX_STRIDE + 12;
             [
                 f32::from_le_bytes(vb[o..o + 4].try_into().unwrap()),
                 f32::from_le_bytes(vb[o + 4..o + 8].try_into().unwrap()),
@@ -483,22 +475,36 @@ mod tests {
             ]
         };
         let uv = |i: usize| -> [f32; 2] {
-            let o = i * 32 + 24;
+            let o = i * VERTEX_STRIDE + 24;
             [
                 f32::from_le_bytes(vb[o..o + 4].try_into().unwrap()),
                 f32::from_le_bytes(vb[o + 4..o + 8].try_into().unwrap()),
             ]
         };
 
-        // Corners flipped to (a, c, b): A, C(1,0,0), B(2,1,0).
-        assert_eq!(corner(0), [0.0, 0.0, 0.0]);
-        assert_eq!(corner(1), [1.0, 0.0, 0.0]);
-        assert_eq!(corner(2), [2.0, 1.0, 0.0]);
-        // (C-A)×(B-A) = (0,0,1): outward, where the file order gave -Z.
-        assert!(normal(0)[2] > 0.99 && normal(1)[2] > 0.99 && normal(2)[2] > 0.99);
+        // Static position attribute carries the header scale (1,1,1),
+        // normal attribute the header translate (0,0,0).
+        assert_eq!(corner(0), [1.0, 1.0, 1.0]);
+        assert_eq!(corner(1), [1.0, 1.0, 1.0]);
+        assert_eq!(corner(2), [1.0, 1.0, 1.0]);
+        assert!(normal(0) == [0.0; 3] && normal(2) == [0.0; 3]);
         // UVs followed their corners: file a → s=0, file b/c → s=3.
         assert_eq!(uv(0), [0.5 / 4.0, 0.5]);
         assert_eq!(uv(1), [3.5 / 4.0, 0.5]);
         assert_eq!(uv(2), [3.5 / 4.0, 0.5]);
+        // Location 3: original vertex indices in CCW cyclic order starting
+        // with this corner (render order a, c, b), 4th f32 zero-padded.
+        let idx = |i: usize| -> [f32; 4] {
+            let o = i * VERTEX_STRIDE + 32;
+            [
+                f32::from_le_bytes(vb[o..o + 4].try_into().unwrap()),
+                f32::from_le_bytes(vb[o + 4..o + 8].try_into().unwrap()),
+                f32::from_le_bytes(vb[o + 8..o + 12].try_into().unwrap()),
+                f32::from_le_bytes(vb[o + 12..o + 16].try_into().unwrap()),
+            ]
+        };
+        assert_eq!(idx(0), [0.0, 2.0, 1.0, 0.0]);
+        assert_eq!(idx(1), [2.0, 1.0, 0.0, 0.0]);
+        assert_eq!(idx(2), [1.0, 0.0, 2.0, 0.0]);
     }
 }

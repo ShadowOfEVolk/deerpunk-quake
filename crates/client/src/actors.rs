@@ -4,11 +4,8 @@
 //!
 //! Parsing lives in the pure submodules [`mod@palette`], [`mod@mdl`],
 //! [`mod@spr`]; this module uploads to the engine and drives one entity per
-//! actor. Animation is CPU-side pose/skin picking: every pose's interleaved
-//! vertex bytes are built once and cached per model, and per frame a pose
-//! change is a single `update_from_mesh` — the steady state is just one
-//! `TransformComponent` write per entity. A missing/unloadable model is
-//! skipped (its actor silently dropped), never an error.
+//! actor. All instances share a static mesh and vertex animation texture.
+//! Each actor has one RGBA8 texel selecting two pose rows and their blend.
 
 mod mdl;
 mod palette;
@@ -33,21 +30,15 @@ use quake_common::Vfs;
 const MDL_SHADER: &str = "file://shaders/actor.wgsl";
 const SPRITE_SHADER: &str = "file://shaders/actor_sprite.wgsl";
 
-/// Alias-model vertex stride: position 12 + normal 12 + uv 8.
-const MDL_VERTEX_SIZE: u32 = 32;
-
-/// One uploaded MDL model: every pose's interleaved bytes cached; one material
-/// per skin frame.
 struct MdlModel {
-    /// Pak path it was loaded from, to detect same-slot model replacement.
     name: String,
-    core: Rc<mdl::Mdl>,
-    /// Material per skin frame (parallel to `core.skin_rgba`).
-    skin_mats: Vec<MaterialHandle>,
-    indices: Vec<u32>,
-    bounds_min: [f32; 3],
-    bounds_max: [f32; 3],
-    pose_bytes: RefCell<HashMap<usize, Rc<Vec<u8>>>>,
+    frames: Vec<mdl::Frame>,
+    skins: Vec<mdl::Skin>,
+    handle: MeshHandle,
+    index_count: u32,
+    bounds: ([f32; 3], [f32; 3]),
+    // MultiMesh3D retains a pointer, so groups must not move on cache growth.
+    groups: RefCell<HashMap<(usize, usize), Box<[MeshGroup; 1]>>>,
 }
 
 /// One uploaded SPR model.
@@ -67,17 +58,73 @@ struct SprUpload {
 
 /// A live MDL entity (a game actor or the first-person viewmodel).
 struct ModelEnt {
-    /// Game actor id (`usize::MAX` for the viewmodel).
+    /// Game actor id (zero is reserved for the local viewmodel).
     id: usize,
     world: u64,
-    mesh: Mesh,
-    handle: MeshHandle,
-    groups: Box<[MeshGroup; 1]>,
     model: Rc<MdlModel>,
     skin_frame: usize,
-    pose: usize,
+    blend: PoseBlend,
+    pixel: [u8; 4],
+    bound_skin: Option<usize>,
     frame: usize,
     frame_time: f32,
+}
+
+#[derive(Default)]
+struct PoseBlend {
+    from: usize,
+    to: Option<usize>,
+    elapsed: f32,
+}
+
+impl PoseBlend {
+    fn advance(&mut self, pose: usize, dt: f32, duration: f32) -> [u8; 4] {
+        if self.to != Some(pose) {
+            self.from = self.to.replace(pose).unwrap_or(pose);
+            self.elapsed = 0.0;
+        }
+        self.elapsed += dt;
+        let weight = if self.from == pose {
+            1.0
+        } else {
+            (self.elapsed / duration).min(1.0)
+        };
+        // Two 10-bit VAT rows and an 8-bit weight, decoded by actor.wgsl.
+        [
+            self.from as u8,
+            pose as u8,
+            ((self.from >> 8) | ((pose >> 8) << 2)) as u8,
+            (weight * 255.0).round() as u8,
+        ]
+    }
+}
+
+#[test]
+fn pose_blend_starts_at_spawn_pose_and_freezes_when_paused() {
+    let mut blend = PoseBlend::default();
+    assert_eq!(blend.advance(1023, 0.0, 0.1), [255, 255, 15, 255]);
+    assert_eq!(blend.advance(257, 0.05, 0.1), [255, 1, 7, 128]);
+    assert_eq!(blend.advance(257, 0.0, 0.1), [255, 1, 7, 128]);
+    assert_eq!(blend.advance(257, 0.1, 0.1), [255, 1, 7, 255]);
+}
+
+const PAGE_SIZE: usize = 256;
+
+struct PosePage {
+    uri: String,
+    pixels: [u8; PAGE_SIZE * 4],
+    dirty: bool,
+}
+
+impl PosePage {
+    fn upload(&mut self, api: &EngineApi) -> Result<(), String> {
+        if self.dirty {
+            api.textures
+                .update_texture_fmt(&self.uri, PAGE_SIZE as u32, 1, &self.pixels, 1)?;
+            self.dirty = false;
+        }
+        Ok(())
+    }
 }
 
 /// A live sprite entity.
@@ -115,6 +162,7 @@ struct State {
     quad: Option<MeshHandle>,
     fx_dot: FxDots,
     mdl_ents: Vec<ModelEnt>,
+    pose_pages: HashMap<usize, PosePage>,
     spr_ents: Vec<SpriteEnt>,
     fx: Vec<FxDot>,
     view_model: Option<ModelEnt>,
@@ -178,6 +226,7 @@ impl State {
             quad: None,
             fx_dot: FxDots::default(),
             mdl_ents: Vec::new(),
+            pose_pages: HashMap::new(),
             spr_ents: Vec::new(),
             fx: Vec::new(),
             view_model: None,
@@ -219,6 +268,32 @@ impl State {
 
         self.sync_models(entities, vfs, dt, api);
         self.sync_viewmodel(state, vfs, dt, api);
+        // Edict zero is the world, so its texel is free for the viewmodel.
+        for ent in self.mdl_ents.iter_mut().chain(self.view_model.iter_mut()) {
+            let slot = ent.id;
+            let page_id = slot / PAGE_SIZE;
+            let page = self.pose_pages.entry(page_id).or_insert_with(|| PosePage {
+                uri: format!("quake://mdl/blend/{page_id}"),
+                pixels: [0; PAGE_SIZE * 4],
+                dirty: true,
+            });
+            let start = (slot % PAGE_SIZE) * 4;
+            let pixel = &mut page.pixels[start..start + 4];
+            if pixel != ent.pixel {
+                pixel.copy_from_slice(&ent.pixel);
+                page.dirty = true;
+            }
+        }
+        for page in self.pose_pages.values_mut() {
+            page.upload(api)?;
+        }
+        // Material creation resolves the page URI immediately.
+        for ent in self.mdl_ents.iter_mut().chain(self.view_model.iter_mut()) {
+            if ent.bound_skin != Some(ent.skin_frame) {
+                let slot = ent.id;
+                bind_model(ent, slot, &self.pose_pages[&(slot / PAGE_SIZE)].uri, api);
+            }
+        }
         self.sync_sprites(entities, vfs, dt, api);
         self.sync_effects(state, api);
         Ok(())
@@ -295,10 +370,11 @@ impl State {
         let pal = self.palette.as_ref()?;
         let bytes = vfs.read(name).ok()?;
         let core = mdl::parse(&bytes, name, &pal[..]).ok()?;
-        let model = MdlModel {
-            name: name.to_string(),
-            ..upload_model(api, core, name)
-        };
+        let model = upload_model(api, core, name)
+            .map_err(|err| {
+                log::error!("[quake-client] {name}: {err}");
+            })
+            .ok()?;
         let model = Rc::new(model);
         self.models.insert(name.to_string(), model.clone());
         Some(model)
@@ -318,13 +394,13 @@ impl State {
             }
             self.view_model_name = state.weapon_model.clone();
             if let Some(model) = self.load_model(api, vfs, &state.weapon_model) {
-                self.view_model = Some(spawn_model(api, model, usize::MAX));
+                self.view_model = Some(spawn_model(api, model, 0));
             }
         }
         // Pose/skin come from the snapshot; the transform belongs to the local
         // camera via [`State::view`] (runs every render, not only on snapshot).
         if let Some(ent) = &mut self.view_model {
-            update_model_pose(ent, state.weapon_frame, dt, api);
+            update_model(ent, state.weapon_frame, 0, dt, self.clock);
         }
     }
 
@@ -458,7 +534,10 @@ impl State {
         }
         self.fx_dot.release(api);
         for m in self.models.values() {
-            release_mats(api, &m.skin_mats);
+            api.mesh.unpin(m.handle);
+            for group in m.groups.borrow().values() {
+                api.materials.release(group[0].material.0);
+            }
         }
         for m in self.sprites.values() {
             for u in &m.frames {
@@ -468,16 +547,9 @@ impl State {
             }
         }
         self.models.clear();
+        self.pose_pages.clear();
         self.sprites.clear();
         self.view_model_name.clear();
-    }
-}
-
-fn release_mats(api: &EngineApi, mats: &[MaterialHandle]) {
-    for &m in mats {
-        if m.0 != 0 {
-            api.materials.release(m.0);
-        }
     }
 }
 
@@ -487,11 +559,8 @@ fn destroy(api: &EngineApi, world: u64) {
     }
 }
 
-/// Per-actor update: pose (only rebuilds geometry when the pose changes) +
-/// skin + transform.
 fn update_model_actor(ent: &mut ModelEnt, actor: &GameActor, dt: f32, clock: f32, api: &EngineApi) {
-    update_model_pose(ent, actor.frame, dt, api);
-    update_model_skin(ent, actor.skin, clock, api);
+    update_model(ent, actor.frame, actor.skin, dt, clock);
     apply_transform(
         api,
         ent.world,
@@ -501,16 +570,9 @@ fn update_model_actor(ent: &mut ModelEnt, actor: &GameActor, dt: f32, clock: f32
     );
 }
 
-/// Select the pose for `frame_index` (stepping pose groups by wall-clock) and
-/// re-upload geometry only when the selected pose changes.
-fn update_model_pose(ent: &mut ModelEnt, frame_index: usize, dt: f32, api: &EngineApi) {
-    let core = &ent.model.core;
-    let nframes = core.frames.len();
-    let f = if nframes == 0 {
-        0
-    } else {
-        frame_index % nframes
-    };
+fn update_model(ent: &mut ModelEnt, frame_index: usize, skin_index: usize, dt: f32, clock: f32) {
+    let core = &ent.model;
+    let f = frame_index % core.frames.len();
     if ent.frame != f {
         ent.frame = f;
         ent.frame_time = 0.0;
@@ -525,22 +587,6 @@ fn update_model_pose(ent: &mut ModelEnt, frame_index: usize, dt: f32, api: &Engi
         let k = (ent.frame_time / it) as usize % mframe.poses.len();
         mframe.poses[k]
     };
-    if ent.pose == pose {
-        return;
-    }
-    ent.pose = pose;
-    let bytes = ent.model.pose_bytes_for(pose);
-    ent.mesh.vertex_bytes.clear();
-    ent.mesh.vertex_bytes.extend_from_slice(&bytes);
-    if !api.mesh.update_from_mesh(ent.handle, &ent.mesh) {
-        log::warn!("[quake-client] stale mesh for '{}'", core.name);
-    }
-}
-
-/// Select the active skin frame (stepping group skins by wall-clock) and
-/// re-point the entity's single group at its material when it changes.
-fn update_model_skin(ent: &mut ModelEnt, skin_index: usize, clock: f32, api: &EngineApi) {
-    let core = &ent.model.core;
     let nskins = core.skins.len();
     let s = if nskins == 0 { 0 } else { skin_index % nskins };
     let skin_frame = match core.skins.get(s) {
@@ -552,132 +598,100 @@ fn update_model_skin(ent: &mut ModelEnt, skin_index: usize, clock: f32, api: &En
         }
         None => 0,
     };
-    if skin_frame == ent.skin_frame {
-        return;
-    }
-    ent.skin_frame = skin_frame;
-    let group = skin_group_of(ent, skin_frame);
-    let new_groups = Box::new([group]);
-    let mm = multimesh(ent.handle, &new_groups[..], &[u64::MAX]);
-    api.client_world.set(ent.world, MultiMesh3D::index(), mm);
-    ent.groups = new_groups;
-}
-
-fn skin_group_of(ent: &ModelEnt, skin_frame: usize) -> MeshGroup {
-    MeshGroup {
-        first_index: 0,
-        index_count: ent.model.indices.len() as u32,
-        vertex_offset: 0,
-        material: ent
-            .model
-            .skin_mats
-            .get(skin_frame)
-            .copied()
-            .unwrap_or(MaterialHandle(0)),
-        bounds_min: ent.model.bounds_min,
-        bounds_max: ent.model.bounds_max,
-    }
-}
-
-/// Create the world entity + first-pose mesh + multimesh for a model.
-fn spawn_model(api: &EngineApi, model: Rc<MdlModel>, id: usize) -> ModelEnt {
-    let (bmin, bmax) = model.core.bounds;
-    let bytes = model.pose_bytes_for(0);
-    let mut mesh = Mesh {
-        vertex_size: MDL_VERTEX_SIZE,
-        vertex_bytes: bytes.as_ref().clone(),
-        indices: model.indices.clone(),
-        bounds_min: bmin,
-        bounds_max: bmax,
-        ..Mesh::empty()
+    // QuakeC STATE advances at 10 Hz; grouped frames carry their own interval.
+    let duration = if mframe.poses.len() > 1 {
+        mframe.interval.max(0.001)
+    } else {
+        0.1
     };
-    let handle = api.mesh.create_from_mesh(&mesh);
+    ent.pixel = ent.blend.advance(pose, dt, duration);
+    ent.skin_frame = skin_frame;
+}
+
+fn bind_model(ent: &mut ModelEnt, slot: usize, uri: &str, api: &EngineApi) {
+    let core = &ent.model;
+    let skin_frame = ent.skin_frame;
+    let mut groups = core.groups.borrow_mut();
+    let group = groups.entry((skin_frame, slot)).or_insert_with(|| {
+        let name = &core.name;
+        let index = slot % PAGE_SIZE;
+        let props = format!(r#"[["_NormalMap","quake://mdl/{name}/skin_{skin_frame}"],["_ORMMap","quake://mdl/{name}/vat"],["_DataMap0","{uri}"],["_BaseColor",[{index},1,1,1]]]"#);
+        Box::new([MeshGroup {
+            first_index: 0,
+            index_count: core.index_count,
+            vertex_offset: 0,
+            material: MaterialHandle(api.materials.create(MDL_SHADER, "", props.as_bytes())),
+            bounds_min: core.bounds.0,
+            bounds_max: core.bounds.1,
+        }])
+    });
+    ent.bound_skin = Some(skin_frame);
+    let mm = multimesh(core.handle, &group[..], &[u64::MAX]);
+    api.client_world.set(ent.world, MultiMesh3D::index(), mm);
+}
+
+fn spawn_model(api: &EngineApi, model: Rc<MdlModel>, id: usize) -> ModelEnt {
     let world = api.client_world.spawn();
     api.client_world.set(
         world,
         TransformComponent::index(),
         TransformComponent::default(),
     );
-    let skin0 = match model.core.skins.first() {
-        Some(mdl::Skin::Single(ix)) => *ix,
-        Some(mdl::Skin::Group { frames, .. }) => frames[0],
-        None => 0,
-    };
-    let group = MeshGroup {
-        first_index: 0,
-        index_count: model.indices.len() as u32,
-        vertex_offset: 0,
-        material: model
-            .skin_mats
-            .get(skin0)
-            .copied()
-            .unwrap_or(MaterialHandle(0)),
-        bounds_min: bmin,
-        bounds_max: bmax,
-    };
-    let groups = Box::new([group]);
-    api.client_world.set(
-        world,
-        MultiMesh3D::index(),
-        multimesh(handle, &groups[..], &[u64::MAX]),
-    );
-    // Keep the template empty until a pose actually changes.
-    mesh.vertex_bytes.clear();
     ModelEnt {
         id,
         world,
-        mesh,
-        handle,
-        groups,
         model,
-        skin_frame: skin0,
-        pose: 0,
+        skin_frame: usize::MAX,
+        blend: PoseBlend::default(),
+        pixel: [0; 4],
+        bound_skin: None,
         frame: usize::MAX,
         frame_time: 0.0,
     }
 }
 
-impl MdlModel {
-    /// Interleaved vertex bytes for `pose`, built once and cached.
-    fn pose_bytes_for(&self, pose: usize) -> Rc<Vec<u8>> {
-        if let Some(b) = self.pose_bytes.borrow().get(&pose) {
-            return b.clone();
-        }
-        let bytes = Rc::new(mdl::pose_vertex_bytes(&self.core, pose));
-        self.pose_bytes.borrow_mut().insert(pose, bytes.clone());
-        bytes
-    }
-}
-
-// ── Uploads ────────────────────────────────────────────────────
-
-fn upload_model(api: &EngineApi, core: mdl::Mdl, name: &str) -> MdlModel {
-    // Textures first: material create materializes their URIs.
-    let mut skin_mats = Vec::with_capacity(core.skin_rgba.len());
+fn upload_model(api: &EngineApi, core: mdl::Mdl, name: &str) -> Result<MdlModel, String> {
+    let width = core.numverts;
+    let height = core.vat.len() / (4 * width);
+    api.textures.update_texture_fmt(
+        &format!("quake://mdl/{name}/vat"),
+        width as u32,
+        height as u32,
+        &core.vat,
+        1,
+    )?;
     for (i, rgba) in core.skin_rgba.iter().enumerate() {
-        let uri = format!("quake://mdl/{name}/skin_{i}");
-        let _ = api.textures.update_texture_fmt(
-            &uri,
+        api.textures.update_texture_fmt(
+            &format!("quake://mdl/{name}/skin_{i}"),
             core.skinwidth as u32,
             core.skinheight as u32,
             rgba,
             1,
-        );
-        let props = format!("[[\"_NormalMap\",\"{uri}\"]]");
-        let mh = MaterialHandle(api.materials.create(MDL_SHADER, "", props.as_bytes()));
-        skin_mats.push(mh);
+        )?;
     }
-    let indices: Vec<u32> = (0..core.tris.len() as u32 * 3).collect();
-    let (bmin, bmax) = core.bounds;
-    MdlModel {
-        name: name.to_owned(),
-        core: Rc::new(core),
-        skin_mats,
-        indices,
-        bounds_min: bmin,
-        bounds_max: bmax,
-        pose_bytes: RefCell::new(HashMap::new()),
+    let index_count = (core.vertex_bytes.len() / mdl::VERTEX_STRIDE) as u32;
+    let mesh = Mesh {
+        vertex_size: mdl::VERTEX_STRIDE as u32,
+        vertex_bytes: core.vertex_bytes,
+        indices: (0..index_count).collect(),
+        bounds_min: core.bounds.0,
+        bounds_max: core.bounds.1,
+        ..Mesh::empty()
+    };
+    let handle = api.mesh.create_from_mesh(&mesh);
+    if !handle.is_valid() {
+        return Err("VAT mesh upload failed".into());
     }
+    api.mesh.pin(handle);
+    Ok(MdlModel {
+        name: core.name,
+        frames: core.frames,
+        skins: core.skins,
+        handle,
+        index_count,
+        bounds: core.bounds,
+        groups: RefCell::new(HashMap::new()),
+    })
 }
 
 fn upload_sprite(api: &EngineApi, core: spr::Spr, name: &str) -> SprModel {
