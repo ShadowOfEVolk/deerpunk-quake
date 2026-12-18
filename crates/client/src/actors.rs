@@ -56,11 +56,13 @@ struct SprUpload {
     height: f32,
 }
 
-/// A live MDL entity (a game actor or the first-person viewmodel).
+/// A live MDL entity: an MDL group attached to a replicated client-world
+/// entity, or the first-person viewmodel (which owns its own entity).
 struct ModelEnt {
-    /// Game actor id (zero is reserved for the local viewmodel).
-    id: usize,
+    /// Client-world entity carrying the MultiMesh3D group and the transform.
     world: u64,
+    /// QC edict slot: pose-page texel and material `_BaseColor` index.
+    slot: usize,
     model: Rc<MdlModel>,
     skin_frame: usize,
     blend: PoseBlend,
@@ -68,6 +70,8 @@ struct ModelEnt {
     bound_skin: Option<usize>,
     frame: usize,
     frame_time: f32,
+    /// Matched against this frame's entity slice (pruned when unset).
+    seen: bool,
 }
 
 #[derive(Default)]
@@ -127,15 +131,17 @@ impl PosePage {
     }
 }
 
-/// A live sprite entity.
+/// A live sprite entity: a SPR group attached directly to the replicated
+/// client-world entity (transform belongs to the replica layer).
 struct SpriteEnt {
-    id: usize,
     world: u64,
     groups: Box<[MeshGroup; 1]>,
     model: Rc<SprModel>,
     member: usize,
     frame: usize,
     frame_time: f32,
+    /// Matched against this frame's entity slice (pruned when unset).
+    seen: bool,
 }
 
 /// A transient particle-style effect billboard.
@@ -161,7 +167,7 @@ struct State {
     /// Shared unit quad for sprites and effects.
     quad: Option<MeshHandle>,
     fx_dot: FxDots,
-    mdl_ents: Vec<ModelEnt>,
+    mdl_ents: HashMap<u64, ModelEnt>,
     pose_pages: HashMap<usize, PosePage>,
     spr_ents: Vec<SpriteEnt>,
     fx: Vec<FxDot>,
@@ -225,7 +231,7 @@ impl State {
             sprites: HashMap::new(),
             quad: None,
             fx_dot: FxDots::default(),
-            mdl_ents: Vec::new(),
+            mdl_ents: HashMap::new(),
             pose_pages: HashMap::new(),
             spr_ents: Vec::new(),
             fx: Vec::new(),
@@ -269,8 +275,8 @@ impl State {
         self.sync_models(entities, vfs, dt, api);
         self.sync_viewmodel(state, vfs, dt, api);
         // Edict zero is the world, so its texel is free for the viewmodel.
-        for ent in self.mdl_ents.iter_mut().chain(self.view_model.iter_mut()) {
-            let slot = ent.id;
+        for ent in self.mdl_ents.values_mut().chain(self.view_model.iter_mut()) {
+            let slot = ent.slot;
             let page_id = slot / PAGE_SIZE;
             let page = self.pose_pages.entry(page_id).or_insert_with(|| PosePage {
                 uri: format!("quake://mdl/blend/{page_id}"),
@@ -288,10 +294,9 @@ impl State {
             page.upload(api)?;
         }
         // Material creation resolves the page URI immediately.
-        for ent in self.mdl_ents.iter_mut().chain(self.view_model.iter_mut()) {
+        for ent in self.mdl_ents.values_mut().chain(self.view_model.iter_mut()) {
             if ent.bound_skin != Some(ent.skin_frame) {
-                let slot = ent.id;
-                bind_model(ent, slot, &self.pose_pages[&(slot / PAGE_SIZE)].uri, api);
+                bind_model(ent, &self.pose_pages[&(ent.slot / PAGE_SIZE)].uri, api);
             }
         }
         self.sync_sprites(entities, vfs, dt, api);
@@ -329,38 +334,43 @@ impl State {
 
     // ── MDL actors ────────────────────────────────────────────────
 
+    /// MDL attachments for replicated actors. The replica layer owns the
+    /// client-world entity, its transform and any MultiMesh3D teardown on
+    /// model/slot change or disappearance; we cache one attachment per world
+    /// entity and drive pose/skin only.
     fn sync_models(&mut self, entities: &[GameActor], vfs: &Vfs, dt: f32, api: &EngineApi) {
-        let want: HashMap<usize, &GameActor> = entities
-            .iter()
-            .filter(|a| {
-                a.id != 1
-                    && a.model
-                        .model_path()
-                        .rsplit_once('.')
-                        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("mdl"))
-            })
-            .map(|a| (a.id, a))
-            .collect();
-        // Drop actors that vanished or switched models on the same slot id.
-        self.mdl_ents.retain_mut(|e| match want.get(&e.id) {
-            Some(a) if a.model.model_path() == e.model.name => true,
-            _ => {
-                destroy(api, e.world);
-                false
+        for actor in entities {
+            let m = &actor.model;
+            let path = m.model_path();
+            if m.slot == 1
+                || !path
+                    .rsplit_once('.')
+                    .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("mdl"))
+            {
+                continue;
             }
-        });
-        for actor in want.values() {
-            match self.mdl_ents.iter_mut().find(|e| e.id == actor.id) {
-                Some(ent) => update_model_actor(ent, actor, dt, self.clock, api),
-                None => {
-                    if let Some(model) = self.load_model(api, vfs, actor.model.model_path()) {
-                        let mut ent = spawn_model(api, model, actor.id);
-                        update_model_actor(&mut ent, actor, dt, self.clock, api);
-                        self.mdl_ents.push(ent);
-                    }
+            match self.mdl_ents.get_mut(&actor.world) {
+                Some(ent) if ent.slot == m.slot as usize && ent.model.name == path => {
+                    ent.seen = true;
+                    update_model(ent, m.frame as usize, m.skin as usize, dt, self.clock);
+                    continue;
                 }
+                // Model/slot changed: drop the cache entry (the replica layer
+                // already removed the stale group); rebind below.
+                Some(_) => {
+                    self.mdl_ents.remove(&actor.world);
+                }
+                None => {}
+            }
+            if let Some(model) = self.load_model(api, vfs, path) {
+                let mut ent = model_ent(actor.world, model, m.slot as usize);
+                update_model(&mut ent, m.frame as usize, m.skin as usize, dt, self.clock);
+                self.mdl_ents.insert(actor.world, ent);
             }
         }
+        // Cache entries not matched this frame are stale (world gone or model
+        // changed); the replica layer owns any component teardown.
+        self.mdl_ents.retain(|_, ent| std::mem::take(&mut ent.seen));
     }
 
     fn load_model(&mut self, api: &EngineApi, vfs: &Vfs, name: &str) -> Option<Rc<MdlModel>> {
@@ -394,7 +404,13 @@ impl State {
             }
             self.view_model_name = state.weapon_model.clone();
             if let Some(model) = self.load_model(api, vfs, &state.weapon_model) {
-                self.view_model = Some(spawn_model(api, model, 0));
+                let world = api.client_world.spawn();
+                api.client_world.set(
+                    world,
+                    TransformComponent::index(),
+                    TransformComponent::default(),
+                );
+                self.view_model = Some(model_ent(world, model, 0));
             }
         }
         // Pose/skin come from the snapshot; the transform belongs to the local
@@ -418,39 +434,42 @@ impl State {
         }
     }
 
+    /// SPR replicas: attach one sprite group directly to the replicated
+    /// entity. The replica layer owns the transform and any MultiMesh3D
+    /// teardown; we cache one attachment per world entity and drive frames.
     fn sync_sprites(&mut self, entities: &[GameActor], vfs: &Vfs, dt: f32, api: &EngineApi) {
-        let want: HashMap<usize, &GameActor> = entities
-            .iter()
-            .filter(|a| {
-                a.model
-                    .model_path()
-                    .rsplit_once('.')
-                    .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("spr"))
-            })
-            .map(|a| (a.id, a))
-            .collect();
-        // Drop actors that vanished or switched models on the same slot id.
-        self.spr_ents.retain_mut(|e| match want.get(&e.id) {
-            Some(a) if a.model.model_path() == e.model.name => true,
-            _ => {
-                destroy(api, e.world);
-                false
-            }
-        });
         let quad = self.quad; // MeshHandle is Copy
-        let Some(quad) = quad else { return };
-        for actor in want.values() {
-            match self.spr_ents.iter_mut().find(|e| e.id == actor.id) {
-                Some(ent) => update_sprite_ent(ent, actor, dt, quad, api),
-                None => {
-                    if let Some(model) = self.load_sprite(api, vfs, actor.model.model_path()) {
-                        let mut ent = spawn_sprite(api, model, actor.id, quad);
-                        update_sprite_ent(&mut ent, actor, dt, quad, api);
+        for actor in entities {
+            let path = actor.model.model_path();
+            if !path
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("spr"))
+            {
+                continue;
+            }
+            let Some(quad) = quad else { return };
+            match self.spr_ents.iter().position(|e| e.world == actor.world) {
+                Some(i) if self.spr_ents[i].model.name == path => {
+                    let ent = &mut self.spr_ents[i];
+                    ent.seen = true;
+                    update_sprite_ent(ent, actor.model.frame as usize, dt, quad, api);
+                }
+                // Vanished or switched models: drop the cache entry (the
+                // replica layer already removed the stale group); rebind.
+                i => {
+                    if let Some(i) = i {
+                        self.spr_ents.swap_remove(i);
+                    }
+                    if let Some(model) = self.load_sprite(api, vfs, path) {
+                        let mut ent = attach_sprite(api, model, actor.world, quad);
+                        update_sprite_ent(&mut ent, actor.model.frame as usize, dt, quad, api);
                         self.spr_ents.push(ent);
                     }
                 }
             }
         }
+        // Unmatched entries are stale; the replica layer owns teardown.
+        self.spr_ents.retain_mut(|e| std::mem::take(&mut e.seen));
     }
 
     fn load_sprite(&mut self, api: &EngineApi, vfs: &Vfs, name: &str) -> Option<Rc<SprModel>> {
@@ -460,11 +479,7 @@ impl State {
         let pal = self.palette.as_ref()?;
         let bytes = vfs.read(name).ok()?;
         let core = spr::parse(&bytes, name, &pal[..]).ok()?;
-        let model = SprModel {
-            name: name.to_string(),
-            ..upload_sprite(api, core, name)
-        };
-        let model = Rc::new(model);
+        let model = Rc::new(upload_sprite(api, core, name));
         self.sprites.insert(name.to_string(), model.clone());
         Some(model)
     }
@@ -515,11 +530,17 @@ impl State {
     }
 
     fn clear(&mut self, api: &EngineApi) {
-        for e in self.mdl_ents.drain(..) {
-            destroy(api, e.world);
+        // Replicated entities are not ours to destroy; detach the MDL group.
+        for (world, _) in self.mdl_ents.drain() {
+            if api.client_world.is_alive(world) {
+                api.client_world.remove(world, MultiMesh3D::index());
+            }
         }
+        // SPR groups live on replicated entities: detach only, never destroy.
         for e in self.spr_ents.drain(..) {
-            destroy(api, e.world);
+            if api.client_world.is_alive(e.world) {
+                api.client_world.remove(e.world, MultiMesh3D::index());
+            }
         }
         if let Some(ent) = self.view_model.take() {
             destroy(api, ent.world);
@@ -557,17 +578,6 @@ fn destroy(api: &EngineApi, world: u64) {
     if api.client_world.is_alive(world) {
         api.client_world.destroy(world);
     }
-}
-
-fn update_model_actor(ent: &mut ModelEnt, actor: &GameActor, dt: f32, clock: f32, api: &EngineApi) {
-    update_model(ent, actor.frame, actor.skin, dt, clock);
-    apply_transform(
-        api,
-        ent.world,
-        Vec3::from(actor.origin),
-        quat_from_angles(actor.angles),
-        Vec3::ONE,
-    );
 }
 
 fn update_model(ent: &mut ModelEnt, frame_index: usize, skin_index: usize, dt: f32, clock: f32) {
@@ -608,37 +618,32 @@ fn update_model(ent: &mut ModelEnt, frame_index: usize, skin_index: usize, dt: f
     ent.skin_frame = skin_frame;
 }
 
-fn bind_model(ent: &mut ModelEnt, slot: usize, uri: &str, api: &EngineApi) {
+fn bind_model(ent: &mut ModelEnt, uri: &str, api: &EngineApi) {
     let core = &ent.model;
+    let slot = ent.slot;
     let skin_frame = ent.skin_frame;
     let mut groups = core.groups.borrow_mut();
     let group = groups.entry((skin_frame, slot)).or_insert_with(|| {
-        let name = &core.name;
-        let index = slot % PAGE_SIZE;
-        let props = format!(r#"[["_NormalMap","quake://mdl/{name}/skin_{skin_frame}"],["_ORMMap","quake://mdl/{name}/vat"],["_DataMap0","{uri}"],["_BaseColor",[{index},1,1,1]]]"#);
-        Box::new([MeshGroup {
-            first_index: 0,
-            index_count: core.index_count,
-            vertex_offset: 0,
-            material: MaterialHandle(api.materials.create(MDL_SHADER, "", props.as_bytes())),
-            bounds_min: core.bounds.0,
-            bounds_max: core.bounds.1,
-        }])
-    });
-    ent.bound_skin = Some(skin_frame);
+            let name = &core.name;
+            let index = slot % PAGE_SIZE;
+            let props = format!(r#"[["_NormalMap","quake://mdl/{name}/skin_{skin_frame}"],["_ORMMap","quake://mdl/{name}/vat"],["_DataMap0","{uri}"],["_BaseColor",[{index},1,1,1]]]"#);
+            Box::new([MeshGroup {
+                first_index: 0,
+                index_count: core.index_count,
+                vertex_offset: 0,
+                material: MaterialHandle(api.materials.create(MDL_SHADER, "", props.as_bytes())),
+                bounds_min: core.bounds.0,
+                bounds_max: core.bounds.1,
+            }])
+        });
     let mm = multimesh(core.handle, &group[..], &[u64::MAX]);
+    ent.bound_skin = Some(skin_frame);
     api.client_world.set(ent.world, MultiMesh3D::index(), mm);
 }
 
-fn spawn_model(api: &EngineApi, model: Rc<MdlModel>, id: usize) -> ModelEnt {
-    let world = api.client_world.spawn();
-    api.client_world.set(
-        world,
-        TransformComponent::index(),
-        TransformComponent::default(),
-    );
+fn model_ent(world: u64, model: Rc<MdlModel>, slot: usize) -> ModelEnt {
     ModelEnt {
-        id,
+        slot,
         world,
         model,
         skin_frame: usize::MAX,
@@ -647,6 +652,7 @@ fn spawn_model(api: &EngineApi, model: Rc<MdlModel>, id: usize) -> ModelEnt {
         bound_skin: None,
         frame: usize::MAX,
         frame_time: 0.0,
+        seen: true,
     }
 }
 
@@ -702,7 +708,12 @@ fn upload_sprite(api: &EngineApi, core: spr::Spr, name: &str) -> SprModel {
             let _ = api
                 .textures
                 .update_texture_fmt(&uri, m.width, m.height, &m.rgba, 1);
-            let props = format!("[[\"_NormalMap\",\"{uri}\"]]");
+            // _BaseColor.xy carries the frame's world dimensions for the
+            // billboard shader (the replica owns the transform, scale 1).
+            let props = format!(
+                "[[\"_NormalMap\",\"{uri}\"],[\"_BaseColor\",[{},{},0,1]]]",
+                m.width, m.height
+            );
             let mh = MaterialHandle(api.materials.create(SPRITE_SHADER, "", props.as_bytes()));
             frames.push(SprUpload {
                 mat: mh,
@@ -718,43 +729,44 @@ fn upload_sprite(api: &EngineApi, core: spr::Spr, name: &str) -> SprModel {
     }
 }
 
-fn spawn_sprite(api: &EngineApi, model: Rc<SprModel>, id: usize, quad: MeshHandle) -> SpriteEnt {
-    let world = api.client_world.spawn();
-    api.client_world.set(
-        world,
-        TransformComponent::index(),
-        TransformComponent::default(),
-    );
-    let member = 0usize;
+/// Attach a SPR group to the replicated entity `world` (no transform write;
+/// dimensions come from the material `_BaseColor` in the billboard shader).
+fn attach_sprite(api: &EngineApi, model: Rc<SprModel>, world: u64, quad: MeshHandle) -> SpriteEnt {
     let src = &model.frames[0];
-    let group = MeshGroup {
-        first_index: 0,
-        index_count: 6,
-        vertex_offset: 0,
-        material: src.mat,
-        bounds_min: [-0.5, -0.5, 0.0],
-        bounds_max: [0.5, 0.5, 0.0],
-    };
-    let groups = Box::new([group]);
+    let groups = Box::new([sprite_group(src)]);
     api.client_world.set(
         world,
         MultiMesh3D::index(),
         multimesh(quad, &groups[..], &[u64::MAX]),
     );
     SpriteEnt {
-        id,
         world,
         groups,
         model,
-        member,
+        member: 0,
         frame: usize::MAX,
         frame_time: 0.0,
+        seen: true,
+    }
+}
+
+/// Group for one sprite frame member; bounds follow the frame's pixel size.
+fn sprite_group(src: &SprUpload) -> MeshGroup {
+    // A billboard can turn in any direction without changing its transform.
+    let radius = src.width.hypot(src.height) * 0.5;
+    MeshGroup {
+        first_index: 0,
+        index_count: 6,
+        vertex_offset: 0,
+        material: src.mat,
+        bounds_min: [-radius; 3],
+        bounds_max: [radius; 3],
     }
 }
 
 fn update_sprite_ent(
     ent: &mut SpriteEnt,
-    actor: &GameActor,
+    frame_index: usize,
     dt: f32,
     quad: MeshHandle,
     api: &EngineApi,
@@ -764,7 +776,7 @@ fn update_sprite_ent(
     let f = if nframes == 0 {
         0
     } else {
-        actor.frame % nframes
+        frame_index % nframes
     };
     if ent.frame != f {
         ent.frame = f;
@@ -784,16 +796,7 @@ fn update_sprite_ent(
         (base + member.min(mf.members.len() - 1)).min(ent.model.frames.len().saturating_sub(1));
     if flat != ent.member {
         ent.member = flat;
-        let src = &ent.model.frames[flat];
-        let group = MeshGroup {
-            first_index: 0,
-            index_count: 6,
-            vertex_offset: 0,
-            material: src.mat,
-            bounds_min: [-0.5, -0.5, 0.0],
-            bounds_max: [0.5, 0.5, 0.0],
-        };
-        let new_groups = Box::new([group]);
+        let new_groups = Box::new([sprite_group(&ent.model.frames[flat])]);
         api.client_world.set(
             ent.world,
             MultiMesh3D::index(),
@@ -801,10 +804,6 @@ fn update_sprite_ent(
         );
         ent.groups = new_groups;
     }
-    let src = &ent.model.frames[ent.member];
-    let scale = Vec3::new(src.width, src.height, 1.0);
-    let rot = upright_quat(actor.angles[1]);
-    apply_transform(api, ent.world, Vec3::from(actor.origin), rot, scale);
 }
 
 /// Group for a glow effect dot (unit quad, one material).
@@ -855,16 +854,6 @@ fn quat_from_angles(a: [f32; 3]) -> Quat {
         * Mat3::from_rotation_y(a[0].to_radians())
         * Mat3::from_rotation_x(a[2].to_radians());
     Quat::from_mat3(&m)
-}
-
-/// Upright camera billboard: quad local X → camera right, Y → world up,
-/// Z → camera forward (so the sprite always faces the camera, staying upright).
-fn upright_quat(yaw: f32) -> Quat {
-    let yaw = yaw.to_radians();
-    let fwd = Vec3::new(yaw.cos(), yaw.sin(), 0.0);
-    let up = Vec3::Z;
-    let right = up.cross(fwd);
-    Quat::from_mat3(&Mat3::from_cols(right, up, fwd))
 }
 
 /// Camera basis from view angles (`pitch` positive = looking down).
@@ -983,19 +972,6 @@ fn dot_rgba(c: [u8; 3]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn upright_quat_stays_upright_and_faces() {
-        for &y in &[0.0_f32, 90.0, 45.0, 200.0] {
-            let q = upright_quat(y);
-            let up = q * Vec3::Y;
-            assert!((up - Vec3::Z).length() < 1e-3, "up@yaw={y}");
-            // Local +Z points along the camera's forward (yaw on the plane).
-            let fwd = q * Vec3::Z;
-            let expect = Vec3::new(y.to_radians().cos(), y.to_radians().sin(), 0.0);
-            assert!((fwd - expect).length() < 1e-3, "fwd@yaw={y}");
-        }
-    }
 
     #[test]
     fn identity_angles_face_plus_x() {

@@ -87,11 +87,13 @@ pub(crate) fn identify(api: &EngineApi, entity: u64, link: QuakeEdict) {
 }
 
 /// Quake angles (degrees, pitch/yaw/roll) → engine rotation.
-fn angles_to_quat(angles: Vec3) -> Quat {
+fn angles_to_quat(angles: Vec3, brush: bool) -> Quat {
+    // BSP submodels use the opposite pitch convention to alias models.
+    let pitch = if brush { -angles.x } else { angles.x };
     Quat::from_euler(
         EulerRot::ZYX,
         angles.y.to_radians(),
-        angles.x.to_radians(),
+        pitch.to_radians(),
         angles.z.to_radians(),
     )
 }
@@ -99,7 +101,13 @@ fn angles_to_quat(angles: Vec3) -> Quat {
 pub(crate) fn update(api: &EngineApi, id: u64, state: &MirrorState) {
     let tf = deerpunk_engine_common::components::TransformComponent {
         position: state.origin,
-        rotation: angles_to_quat(state.angles),
+        rotation: angles_to_quat(
+            state.angles,
+            state
+                .model
+                .as_ref()
+                .is_some_and(|m| m.model_path().starts_with('*')),
+        ),
         scale: Vec3::ONE,
     };
     api.world.set(
@@ -129,6 +137,16 @@ pub(crate) fn update(api: &EngineApi, id: u64, state: &MirrorState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replicated_brush_rotation_preserves_quake_axes() {
+        assert_eq!(angles_to_quat(Vec3::ZERO, true), Quat::IDENTITY);
+        let yaw = Vec3::Y * 90.;
+        let pitch = Vec3::X * 90.;
+        assert!((angles_to_quat(yaw, true) * Vec3::X - Vec3::Y).length() < 1e-5);
+        assert!((angles_to_quat(pitch, true) * Vec3::X - Vec3::Z).length() < 1e-5);
+        assert!((angles_to_quat(pitch, false) * Vec3::X + Vec3::Z).length() < 1e-5);
+    }
 
     #[test]
     fn edict_classname_truncates_and_reads_back() {

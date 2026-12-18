@@ -3,6 +3,8 @@
 //
 //   _NormalMap  one sprite frame (RGBA; palette index 0 already baked to
 //             alpha 0), transparent pass.
+//   _BaseColor  xy = frame dimensions in world units, multiplied with the
+//             transform scale (default [1,1,1,1] keeps unit quads for FX).
 
 enable wgpu_binding_array;
 #@shader pass=mesh_transparent queue=2000 filter=nearest cull=none
@@ -33,9 +35,12 @@ struct VsOut {
 fn vs_main(in: VsIn, @builtin(instance_index) draw_slot: u32) -> VsOut {
     let mu = mesh_mu_slot(draw_slot);
     let axes = transpose(mu.view_proj);
+    // Frame dimensions come from the material (_BaseColor.xy), so the
+    // renderer never needs a transform write for sprite sizing.
+    let dims = materials[mesh_uniform_slots[draw_slot].material_data.x].color.xy;
     let world_pos = mu.model[3].xyz
-        + normalize(axes[0].xyz) * in.position.x * length(mu.model[0].xyz)
-        + normalize(axes[1].xyz) * in.position.y * length(mu.model[1].xyz);
+        + normalize(axes[0].xyz) * in.position.x * length(mu.model[0].xyz) * dims.x
+        + normalize(axes[1].xyz) * in.position.y * length(mu.model[1].xyz) * dims.y;
     var out: VsOut;
     out.pos = mesh_clip_from_world(mu.view_proj, world_pos, mu.camera_pos);
     out.uv = in.uv;

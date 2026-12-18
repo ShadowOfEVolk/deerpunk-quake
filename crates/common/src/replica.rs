@@ -18,11 +18,11 @@ pub const MODEL_PATH_MAX: usize = 64;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QuakeModel {
-    /// QC edict slot (`Actor.id` on the client).
+    /// QC edict slot, also used to address the animation texture.
     #[layout(replicate(cold))]
     pub slot: u32,
     /// QC `model` string, NUL-padded (`*N` for brush submodels).
-    #[layout(replicate(cold))]
+    #[layout(replicate(hot))]
     pub model: [u8; MODEL_PATH_MAX],
     #[layout(replicate(hot))]
     pub frame: u32,

@@ -98,7 +98,6 @@ struct ClientState {
     /// The most recent server frame (camera + dispatch source).
     frame: Option<PlayerState>,
     entities: Vec<Actor>,
-    replica_ids: Vec<u64>,
     prediction: Prediction,
     predicted_eye: Option<[f32; 3]>,
     /// Local view angles in Quake convention: pitch deg positive down,
@@ -150,7 +149,6 @@ impl Default for ClientState {
             overlay: None,
             frame: None,
             entities: Vec::new(),
-            replica_ids: Vec::new(),
             prediction: Prediction::default(),
             predicted_eye: None,
             angles: [0.0; 3],
@@ -688,6 +686,7 @@ pub extern "C" fn client_init(data: ClientInitData) {
     let api = install_engine(data.ctx, data.resolver);
     let _ = install_gamelib_logger(api);
     quake_common::replica::register(api);
+    replicas::register(api);
     if let Err(e) = quake_common::game::init_client(api) {
         log::error!("[quake-cl] user messages: {e}");
         return;
@@ -738,7 +737,7 @@ pub extern "C" fn client_pre_render(delta_time: f32) {
         drive_map_load(api, st);
         ensure_view_entities(api, st);
         if let (Some(state), Some(vfs)) = (&mut st.frame, &st.vfs) {
-            replicas::collect(api, &mut st.replica_ids, &mut st.entities);
+            replicas::collect(api, &mut st.entities);
             let actors = st.actors.get_or_insert_with(actors::Actors::new);
             let dt = if st.paused { 0.0 } else { delta_time };
             if let Err(e) = actors.update(api, state, &st.entities, vfs, dt) {
@@ -762,6 +761,7 @@ pub extern "C" fn client_pre_render(delta_time: f32) {
 pub extern "C" fn client_scene_flushed() {
     with_state(|st| {
         quake_common::game::clear_client();
+        replicas::clear_pending();
         st.entities.clear();
         st.client = None;
         st.cam_entity = 0;

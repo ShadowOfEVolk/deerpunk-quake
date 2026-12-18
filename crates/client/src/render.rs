@@ -2,8 +2,8 @@
 //! frames packed per chain), one baked light atlas (4 style planes per face),
 //! tiny per-frame data textures (style LUT + per-texture rects), the
 //! worldspawn as ONE `MultiMesh3D` (one group per vis leaf), and each brush
-//! submodel as its own `MultiMesh3D` entity (moved and hidden per frame by
-//! [`sync_brushes`]). State lives
+//! submodel as one group in a shared `MultiMesh3D` attached directly to the
+//! replica's world entity by [`sync_brushes`]. State lives
 //! in a thread-local; the caller passes the `EngineApi` (and the parsed
 //! map) on every call. All sampling/animation logic lives in
 //! `gamedir/shaders/quake_map.wgsl`; per frame only the small lookup textures
@@ -21,7 +21,6 @@ use deerpunk_engine_sdk::engine::material::MaterialHandle;
 use deerpunk_engine_sdk::engine::resource::mesh::Mesh;
 use deerpunk_engine_sdk::engine::resource::mesh_handle::MeshHandle;
 use deerpunk_engine_sdk::{Component, EngineApi};
-use glam::{Quat, Vec3};
 
 use crate::replicas::Actor;
 use quake_common::bsp::{Map, Surface};
@@ -56,26 +55,18 @@ fn put_u16(bytes: &mut Vec<u8>, v: u32) {
     bytes.extend_from_slice(&(v as u16).to_le_bytes());
 }
 
-/// One brush submodel: an independently movable/hideable `MultiMesh3D`
-/// entity. Submodel vertices stay in map space, so the entity transform is
-/// `T(origin − R·spawn)·R`, with `spawn` the actor origin captured at first
-/// sight: identity at rest (Quake movers spawn with their QC origin on the
-/// brush, typically its centre), pure translation while moving, and rotation
-/// about the brush's own position when only angles change — matching classic
-/// `R_RotateForEntity`. Visibility is the group mask bit; an actor missing
-/// from the entity list hides the brush.
+/// One brush submodel: one group in the shared (pinned) bmodel mesh, attached
+/// by [`sync_brushes`] directly to each replica world entity whose
+/// `model="*N"` matches. Submodel vertices stay in map space; the server
+/// positions the replica's transform, so no per-brush transform is written
+/// here. Multiple replicas may share one submodel.
 struct Brush {
-    entity: u64,
     /// One group; the pointer identity stays stable across mask-only rewrites.
     group: Vec<MeshGroup>,
-    /// Visibility word (bit 0 = visible).
-    mask: [u64; 1],
-    vis: bool,
     /// `_FaceData` rows of this brush's faces (alt/fullbright flag patches).
     face_first: u32,
     face_count: u32,
-    pos: [f32; 3],
-    angles: [f32; 3],
+    /// Alternate animation chain / fullbright flags of the last matching actor.
     alt: bool,
     fb: bool,
 }
@@ -95,12 +86,15 @@ struct MapRender {
     mask: Vec<u64>,
     /// Leaf of the mask currently written (`usize::MAX` = all-visible).
     cur_leaf: usize,
-    /// One movable/hideable brush submodel per BSP submodel (index 1..).
+    /// One brush submodel group set per BSP submodel (index 1..).
     brushes: Vec<Brush>,
     /// BSP model index → `brushes` slot (for `model="*N"` actors).
     brush_slot: Vec<Option<usize>>,
-    /// Per-frame scratch for brush actor matches, reused (no alloc).
-    want: Vec<Option<([f32; 3], [f32; 3], bool, bool)>>,
+    /// Per-frame scratch for brush actor flag matches, reused (no alloc).
+    want: Vec<Option<(bool, bool)>>,
+    /// Replica world entities we attached a brush `MultiMesh3D` to, so
+    /// unloading can clear the group pointers before the buffers drop.
+    attached: Vec<u64>,
     /// `_FaceData` pixel rows, kept so per-brush flag patches can re-upload
     /// only when they change.
     facedata: Vec<u8>,
@@ -130,6 +124,7 @@ impl MapRender {
             brushes: Vec::new(),
             brush_slot: Vec::new(),
             want: Vec::new(),
+            attached: Vec::new(),
             facedata: Vec::new(),
             facedata_rows: 0,
             styles: Vec::new(),
@@ -415,7 +410,7 @@ pub fn load_map(api: &EngineApi, map: &Map) -> Result<(), String> {
         .update_texture_fmt(STYLE_URI, 256, 2, &styles_px, 1)?;
 
     // Split faces: worldspawn (PVS leaf groups) vs brush submodels (one
-    // entity per BSP model, moved per frame by `sync_brushes`). Triggers,
+    // group per BSP model, shared by its replicas). Triggers,
     // empty faces and bad textures are skipped; sky faces stay in and are
     // sampled on their original polygons by the shader.
     let mut world_faces: Vec<(usize, usize)> = Vec::new(); // (surface, leaf)
@@ -588,14 +583,13 @@ pub fn load_map(api: &EngineApi, map: &Map) -> Result<(), String> {
         return Err("quake-client: worldspawn mesh upload failed".into());
     }
 
-    // One entity per BSP submodel: a single group into the bmodel mesh,
-    // hidden until `sync_brushes` shows its actor.
+    // One group set per BSP submodel into the bmodel mesh; bound to replica
+    // world entities on first sight by `sync_brushes`.
     let mut brushes: Vec<Brush> = Vec::with_capacity(packed_brushes.len());
     let mut brush_slot: Vec<Option<usize>> = vec![None; map.models.len()];
     for pb in packed_brushes {
         brush_slot[pb.model] = Some(brushes.len());
         brushes.push(Brush {
-            entity: 0,
             group: vec![MeshGroup {
                 first_index: pb.first,
                 index_count: pb.count,
@@ -604,12 +598,8 @@ pub fn load_map(api: &EngineApi, map: &Map) -> Result<(), String> {
                 bounds_min: pb.bounds_min,
                 bounds_max: pb.bounds_max,
             }],
-            mask: [0],
-            vis: false,
             face_first: pb.face_first,
             face_count: pb.face_count,
-            pos: [0.0; 3],
-            angles: [0.0; 3],
             alt: false,
             fb: false,
         });
@@ -650,21 +640,10 @@ pub fn load_map(api: &EngineApi, map: &Map) -> Result<(), String> {
     );
     render.entity_world = e_world;
 
+    // Pin the shared brush mesh for the map's lifetime: replicas reference it
+    // directly and `sync_brushes` may bind at any point (or never).
     if bmodel_handle != MeshHandle::INVALID {
-        for b in &mut render.brushes {
-            let e = w.spawn();
-            w.set(
-                e,
-                TransformComponent::index(),
-                TransformComponent::default(),
-            );
-            w.set(
-                e,
-                MultiMesh3D::index(),
-                multimesh(bmodel_handle, &b.group, &b.mask),
-            );
-            b.entity = e;
-        }
+        api.mesh.pin(bmodel_handle);
     }
 
     let (ngroups, nworld, nsub, nbrush) = (
@@ -708,13 +687,20 @@ pub fn unload_map(api: &EngineApi) {
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         let w = &api.client_world;
-        for e in [st.entity_world]
-            .into_iter()
-            .chain(st.brushes.iter().map(|b| b.entity))
-        {
-            if e != 0 && w.is_alive(e) {
-                w.destroy(e);
+        if st.entity_world != 0 && w.is_alive(st.entity_world) {
+            w.destroy(st.entity_world);
+        }
+        // Drop borrowed group pointers before releasing the map's buffers.
+        for &e in &st.attached {
+            if w.is_alive(e)
+                && w.get::<MultiMesh3D>(e, MultiMesh3D::index())
+                    .is_some_and(|m| m.mesh == st.mesh_bmodel)
+            {
+                w.remove(e, MultiMesh3D::index());
             }
+        }
+        if st.mesh_bmodel != MeshHandle::INVALID {
+            api.mesh.unpin(st.mesh_bmodel);
         }
         if st.mat_lit.0 != 0 {
             api.materials.release(st.mat_lit.0);
@@ -808,18 +794,16 @@ pub fn update_frame(api: &EngineApi, map: &Map, eye: [f32; 3], seconds: f32) {
 }
 
 /// Per-frame brush submodel sync from the server snapshot. Each `Actor` with
-/// `model="*N"` positions submodel N at `origin`/`angles`; an actor absent
-/// from the entity list hides the brush (removed). A nonzero `frame` toggles
-/// the brush's animated textures to their alternate chain; `effects`
-/// EF_BRIGHTLIGHT/EF_DIMLIGHT forces fullbright rendering. Only changed
-/// state triggers component writes (mask-only for visibility, transform for
-/// movement) plus one `_FaceData` re-upload when a flag flips.
+/// `model="*N"` binds the submodel N `MultiMesh3D` directly onto its world
+/// entity (the server owns the transform); removal on model/slot change or
+/// model loss is the parent's job, so nothing is hidden or destroyed here.
+/// A nonzero `frame` toggles the brush's animated textures to their
+/// alternate chain; `effects` EF_BRIGHTLIGHT/EF_DIMLIGHT forces fullbright
+/// rendering. Only changed state triggers writes: the component set on first
+/// sight plus one `_FaceData` re-upload when a flag flips.
 pub fn sync_brushes(api: &EngineApi, state: &PlayerState, entities: &[Actor]) {
     STATE.with(|s| {
         let mut st = s.borrow_mut();
-        if st.entity_world == 0 {
-            return;
-        }
         let st = &mut *st;
         // Server lightstyle overrides (dynamic QC styles); absent indices
         // fall back to the client-side stock patterns.
@@ -829,8 +813,11 @@ pub fn sync_brushes(api: &EngineApi, state: &PlayerState, entities: &[Actor]) {
         if st.brushes.is_empty() {
             return;
         }
+        st.attached.clear();
         st.want.clear();
         st.want.resize(st.brushes.len(), None);
+        let w = &api.client_world;
+        let mut facedata_dirty = false;
         for a in entities {
             let Some(rest) = a.model.model_path().strip_prefix('*') else {
                 continue;
@@ -841,61 +828,34 @@ pub fn sync_brushes(api: &EngineApi, state: &PlayerState, entities: &[Actor]) {
             let Some(&Some(slot)) = st.brush_slot.get(n) else {
                 continue;
             };
-            st.want[slot] = Some((
-                a.origin,
-                a.angles,
-                a.frame != 0,
-                (a.effects & (EF_BRIGHTLIGHT | EF_DIMLIGHT)) != 0,
-            ));
+            let alt = a.model.frame != 0;
+            let fb = (a.model.effects & (EF_BRIGHTLIGHT | EF_DIMLIGHT)) != 0;
+            st.want[slot] = Some((alt, fb));
+            st.attached.push(a.world);
+            if !w.has(a.world, MultiMesh3D::index()) {
+                let b = &st.brushes[slot];
+                w.set(
+                    a.world,
+                    MultiMesh3D::index(),
+                    multimesh(st.mesh_bmodel, &b.group, &[1]),
+                );
+            }
         }
-        let w = &api.client_world;
-        let mut facedata_dirty = false;
         for (slot, want) in st.want.iter().enumerate() {
-            let b = &mut st.brushes[slot];
-            let Some((pos, angles, alt, fb)) = *want else {
-                if b.vis {
-                    b.vis = false;
-                    b.mask[0] = 0;
-                    w.set(
-                        b.entity,
-                        MultiMesh3D::index(),
-                        multimesh(st.mesh_bmodel, &b.group, &b.mask),
-                    );
-                }
+            let Some((alt, fb)) = *want else {
                 continue;
             };
-            if !b.vis || b.pos != pos || b.angles != angles {
-                b.pos = pos;
-                b.angles = angles;
-                let rot = brush_rotation(angles);
-                w.set(
-                    b.entity,
-                    TransformComponent::index(),
-                    TransformComponent {
-                        position: Vec3::from(pos),
-                        rotation: rot,
-                        scale: Vec3::ONE,
-                    },
-                );
+            let b = &mut st.brushes[slot];
+            if b.alt == alt && b.fb == fb {
+                continue;
             }
-            if !b.vis {
-                b.vis = true;
-                b.mask[0] = 1;
-                w.set(
-                    b.entity,
-                    MultiMesh3D::index(),
-                    multimesh(st.mesh_bmodel, &b.group, &b.mask),
-                );
+            b.alt = alt;
+            b.fb = fb;
+            let flag = if alt { FACE_ALT } else { 0 } | if fb { FACE_FULLBRIGHT } else { 0 };
+            for f in 0..b.face_count {
+                st.facedata[(b.face_first + f) as usize * 16 + 12] = flag;
             }
-            if b.alt != alt || b.fb != fb {
-                b.alt = alt;
-                b.fb = fb;
-                let flag = if alt { FACE_ALT } else { 0 } | if fb { FACE_FULLBRIGHT } else { 0 };
-                for f in 0..b.face_count {
-                    st.facedata[(b.face_first + f) as usize * 16 + 12] = flag;
-                }
-                facedata_dirty = true;
-            }
+            facedata_dirty = true;
         }
         if facedata_dirty {
             let _ =
@@ -903,42 +863,4 @@ pub fn sync_brushes(api: &EngineApi, state: &PlayerState, entities: &[Actor]) {
                     .update_texture_fmt(FACEDATA_URI, 4, st.facedata_rows, &st.facedata, 1);
         }
     });
-}
-
-/// Quake angles → rotation: yaw counter-clockwise around +Z, pitch positive
-/// down (negated around Y), roll around X — mirroring the classic
-/// `R_RotateForEntity` order (glRotatef yaw → -pitch → roll).
-fn brush_rotation(angles: [f32; 3]) -> Quat {
-    Quat::from_rotation_z(angles[1].to_radians())
-        * Quat::from_rotation_y(-angles[0].to_radians())
-        * Quat::from_rotation_x(angles[2].to_radians())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use glam::Vec3;
-
-    #[test]
-    fn zero_angles_are_identity() {
-        assert_eq!(brush_rotation([0.0; 3]), Quat::IDENTITY);
-    }
-
-    #[test]
-    fn quake_yaw_is_ccw_from_x() {
-        let f = brush_rotation([0.0, 90.0, 0.0]) * Vec3::X;
-        assert!(
-            (f - Vec3::Y).length() < 1e-5,
-            "yaw 90 should turn +X to +Y, got {f:?}"
-        );
-    }
-
-    #[test]
-    fn quake_pitch_positive_down_negates_y_axis() {
-        let f = brush_rotation([90.0, 0.0, 0.0]) * Vec3::X;
-        assert!(
-            (f - Vec3::Z).length() < 1e-5,
-            "pitch 90 should map +X to +Z, got {f:?}"
-        );
-    }
 }

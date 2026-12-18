@@ -8,11 +8,12 @@
         "TransformComponent.position",
         "TransformComponent.rotation",
         "QuakeHealth.health",
+        "QuakeModel.model",
         "QuakeModel.frame",
         "QuakeModel.skin",
         "QuakeModel.effects"
       ],
-      "cold": ["QuakeModel.slot", "QuakeModel.model"]
+      "cold": ["QuakeModel.slot"]
     }
   }
 }
